@@ -3,6 +3,7 @@ package reverseproxy
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/netbirdio/netbird/shared/hash/argon2id"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 	"github.com/netbirdio/netbird/shared/management/proto"
 )
 
@@ -42,7 +44,7 @@ func TestValidate_EmptyDomain(t *testing.T) {
 func TestValidate_NoTargets(t *testing.T) {
 	rp := validProxy()
 	rp.Targets = nil
-	assert.ErrorContains(t, rp.Validate(), "at least one target")
+	assert.ErrorContains(t, rp.Validate(), "at least one endpoint type must be configured")
 }
 
 func TestValidate_EmptyTargetId(t *testing.T) {
@@ -545,4 +547,132 @@ func TestExposeServiceRequest_ToService(t *testing.T) {
 		require.NotNil(t, service.Auth.PasswordAuth)
 		require.NotNil(t, service.Auth.BearerAuth)
 	})
+}
+
+func TestValidate_HTTPAndTLSMutuallyExclusive(t *testing.T) {
+	rp := validProxy()
+	rp.TLSTargetID = "some-peer-id"
+	rp.TLSTargetType = TargetTypePeer
+	rp.TLSTargetPort = 443
+	rp.TLSListenPort = 8443
+	assert.ErrorContains(t, rp.Validate(), "either HTTP targets or TLS passthrough, not both")
+}
+
+func TestValidate_TLSOnly(t *testing.T) {
+	rp := &Service{
+		Name:          "tls-svc",
+		Domain:        "example.com",
+		TLSTargetID:   "peer-1",
+		TLSTargetType: TargetTypePeer,
+		TLSTargetPort: 443,
+		TLSListenPort: 8443,
+	}
+	require.NoError(t, rp.Validate())
+}
+
+func TestValidate_TLSMissingListenPort(t *testing.T) {
+	rp := &Service{
+		Name:          "tls-svc",
+		Domain:        "example.com",
+		TLSTargetID:   "peer-1",
+		TLSTargetType: TargetTypePeer,
+		TLSTargetPort: 443,
+		TLSListenPort: 0,
+	}
+	assert.ErrorContains(t, rp.Validate(), "listen_port is required")
+}
+
+func TestValidate_TLSInvalidTargetPort(t *testing.T) {
+	rp := &Service{
+		Name:          "tls-svc",
+		Domain:        "example.com",
+		TLSTargetID:   "peer-1",
+		TLSTargetType: TargetTypePeer,
+		TLSTargetPort: 0,
+		TLSListenPort: 443,
+	}
+	assert.ErrorContains(t, rp.Validate(), "target_port is required")
+}
+
+func TestValidate_TLSInvalidTargetType(t *testing.T) {
+	rp := &Service{
+		Name:          "tls-svc",
+		Domain:        "example.com",
+		TLSTargetID:   "peer-1",
+		TLSTargetType: "invalid",
+		TLSTargetPort: 443,
+		TLSListenPort: 443,
+	}
+	assert.ErrorContains(t, rp.Validate(), "invalid TLS target_type")
+}
+
+func TestValidate_TLSSubnetValid(t *testing.T) {
+	rp := &Service{
+		Name:          "tls-subnet",
+		Domain:        "example.com",
+		TLSTargetID:   "subnet-1",
+		TLSTargetType: TargetTypeSubnet,
+		TLSTargetPort: 443,
+		TLSTargetHost: netip.MustParseAddr("10.0.0.5"),
+		TLSListenPort: 8443,
+	}
+	require.NoError(t, rp.Validate())
+}
+
+func TestValidate_TLSSubnetMissingHost(t *testing.T) {
+	rp := &Service{
+		Name:          "tls-subnet-no-host",
+		Domain:        "example.com",
+		TLSTargetID:   "subnet-1",
+		TLSTargetType: TargetTypeSubnet,
+		TLSTargetPort: 443,
+		TLSListenPort: 8443,
+	}
+	assert.ErrorContains(t, rp.Validate(), "target_host is required")
+}
+
+func TestFromAPIRequest_TLSInvalidTargetHost(t *testing.T) {
+	invalidHost := "not-an-ip"
+	req := &api.ServiceRequest{
+		Name:    "tls-svc",
+		Domain:  "example.com",
+		Enabled: true,
+		Tls: &api.TLSEndpoint{
+			TargetId:   "subnet-1",
+			TargetType: api.TLSEndpointTargetType(TargetTypeSubnet),
+			TargetPort: 443,
+			TargetHost: &invalidHost,
+			ListenPort: 8443,
+		},
+	}
+
+	var svc Service
+	err := svc.FromAPIRequest(req, "acc-1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "parse TLS target_host")
+}
+
+func TestFromAPIRequest_TLSValidTargetHost(t *testing.T) {
+	validHost := "10.0.0.5"
+	req := &api.ServiceRequest{
+		Name:    "tls-svc",
+		Domain:  "example.com",
+		Enabled: true,
+		Tls: &api.TLSEndpoint{
+			TargetId:   "subnet-1",
+			TargetType: api.TLSEndpointTargetType(TargetTypeSubnet),
+			TargetPort: 443,
+			TargetHost: &validHost,
+			ListenPort: 8443,
+		},
+	}
+
+	var svc Service
+	err := svc.FromAPIRequest(req, "acc-1")
+	require.NoError(t, err)
+	assert.Equal(t, netip.MustParseAddr("10.0.0.5"), svc.TLSTargetHost)
+	assert.Equal(t, "subnet-1", svc.TLSTargetID)
+	assert.Equal(t, TargetTypeSubnet, svc.TLSTargetType)
+	assert.Equal(t, uint16(443), svc.TLSTargetPort)
+	assert.Equal(t, uint16(8443), svc.TLSListenPort)
 }

@@ -220,6 +220,10 @@ const (
 	// AccountPeerExposeDisabled indicates that a user disabled peer expose for the account
 	AccountPeerExposeDisabled Activity = 115
 
+	PortMappingCreated Activity = 116
+	PortMappingUpdated Activity = 117
+	PortMappingDeleted Activity = 118
+
 	AccountDeleted Activity = 99999
 )
 
@@ -364,6 +368,10 @@ var activityMap = map[Activity]Code{
 
 	AccountPeerExposeEnabled:  {"Account peer expose enabled", "account.setting.peer.expose.enable"},
 	AccountPeerExposeDisabled: {"Account peer expose disabled", "account.setting.peer.expose.disable"},
+
+	PortMappingCreated: {"Port mapping created", "portmapping.create"},
+	PortMappingUpdated: {"Port mapping updated", "portmapping.update"},
+	PortMappingDeleted: {"Port mapping deleted", "portmapping.delete"},
 }
 
 // StringCode returns a string code of the activity

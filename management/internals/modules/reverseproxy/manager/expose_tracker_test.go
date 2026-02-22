@@ -21,16 +21,16 @@ func TestExposeKey(t *testing.T) {
 func TestTrackExposeIfAllowed(t *testing.T) {
 	t.Run("first track succeeds", func(t *testing.T) {
 		tracker := &exposeTracker{}
-		alreadyTracked, ok := tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1")
+		alreadyTracked, ok := tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1", false)
 		assert.False(t, alreadyTracked, "first track should not be duplicate")
 		assert.True(t, ok, "first track should be allowed")
 	})
 
 	t.Run("duplicate track detected", func(t *testing.T) {
 		tracker := &exposeTracker{}
-		tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1")
+		tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1", false)
 
-		alreadyTracked, ok := tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1")
+		alreadyTracked, ok := tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1", false)
 		assert.True(t, alreadyTracked, "second track should be duplicate")
 		assert.False(t, ok)
 	})
@@ -38,11 +38,11 @@ func TestTrackExposeIfAllowed(t *testing.T) {
 	t.Run("rejects when at limit", func(t *testing.T) {
 		tracker := &exposeTracker{}
 		for i := range maxExposesPerPeer {
-			_, ok := tracker.TrackExposeIfAllowed("peer1", "domain-"+string(rune('a'+i))+".com", "acct1")
+			_, ok := tracker.TrackExposeIfAllowed("peer1", "domain-"+string(rune('a'+i))+".com", "acct1", false)
 			assert.True(t, ok, "track %d should be allowed", i)
 		}
 
-		alreadyTracked, ok := tracker.TrackExposeIfAllowed("peer1", "over-limit.com", "acct1")
+		alreadyTracked, ok := tracker.TrackExposeIfAllowed("peer1", "over-limit.com", "acct1", false)
 		assert.False(t, alreadyTracked)
 		assert.False(t, ok, "should reject when at limit")
 	})
@@ -50,10 +50,10 @@ func TestTrackExposeIfAllowed(t *testing.T) {
 	t.Run("other peer unaffected by limit", func(t *testing.T) {
 		tracker := &exposeTracker{}
 		for i := range maxExposesPerPeer {
-			tracker.TrackExposeIfAllowed("peer1", "domain-"+string(rune('a'+i))+".com", "acct1")
+			tracker.TrackExposeIfAllowed("peer1", "domain-"+string(rune('a'+i))+".com", "acct1", false)
 		}
 
-		_, ok := tracker.TrackExposeIfAllowed("peer2", "a.com", "acct1")
+		_, ok := tracker.TrackExposeIfAllowed("peer2", "a.com", "acct1", false)
 		assert.True(t, ok, "other peer should still be within limit")
 	})
 }
@@ -61,7 +61,7 @@ func TestTrackExposeIfAllowed(t *testing.T) {
 func TestUntrackExpose(t *testing.T) {
 	tracker := &exposeTracker{}
 
-	tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1")
+	tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1", false)
 	assert.Equal(t, 1, tracker.CountPeerExposes("peer1"))
 
 	tracker.UntrackExpose("peer1", "a.com")
@@ -73,9 +73,9 @@ func TestCountPeerExposes(t *testing.T) {
 
 	assert.Equal(t, 0, tracker.CountPeerExposes("peer1"))
 
-	tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1")
-	tracker.TrackExposeIfAllowed("peer1", "b.com", "acct1")
-	tracker.TrackExposeIfAllowed("peer2", "a.com", "acct1")
+	tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1", false)
+	tracker.TrackExposeIfAllowed("peer1", "b.com", "acct1", false)
+	tracker.TrackExposeIfAllowed("peer2", "a.com", "acct1", false)
 
 	assert.Equal(t, 2, tracker.CountPeerExposes("peer1"), "peer1 should have 2 exposes")
 	assert.Equal(t, 1, tracker.CountPeerExposes("peer2"), "peer2 should have 1 expose")
@@ -93,7 +93,7 @@ func TestRenewTrackedExpose(t *testing.T) {
 	found := tracker.RenewTrackedExpose("peer1", "a.com")
 	assert.False(t, found, "should not find untracked expose")
 
-	tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1")
+	tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1", false)
 
 	found = tracker.RenewTrackedExpose("peer1", "a.com")
 	assert.True(t, found, "should find tracked expose")
@@ -101,7 +101,7 @@ func TestRenewTrackedExpose(t *testing.T) {
 
 func TestRenewTrackedExpose_RejectsExpiring(t *testing.T) {
 	tracker := &exposeTracker{}
-	tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1")
+	tracker.TrackExposeIfAllowed("peer1", "a.com", "acct1", false)
 
 	// Simulate reaper marking the expose as expiring
 	key := exposeKey("peer1", "a.com")
@@ -192,7 +192,7 @@ func TestConcurrentTrackAndCount(t *testing.T) {
 
 	for i := range 5 {
 		_, err := mgr.CreateServiceFromPeer(ctx, testAccountID, testPeerID, &reverseproxy.ExposeServiceRequest{
-			Port:     8080 + i,
+			Port:     uint16(8080 + i),
 			Protocol: "http",
 		})
 		require.NoError(t, err)

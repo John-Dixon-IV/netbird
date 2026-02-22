@@ -26,12 +26,14 @@ import (
 	"github.com/netbirdio/netbird/management/internals/modules/peers"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
+	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/portmapping"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/sessionkey"
 	"github.com/netbirdio/netbird/management/server/types"
 	"github.com/netbirdio/netbird/management/server/users"
 	proxyauth "github.com/netbirdio/netbird/proxy/auth"
 	"github.com/netbirdio/netbird/shared/hash/argon2id"
 	"github.com/netbirdio/netbird/shared/management/proto"
+	nbstatus "github.com/netbirdio/netbird/shared/management/status"
 )
 
 type ProxyOIDCConfig struct {
@@ -47,8 +49,9 @@ type ProxyOIDCConfig struct {
 
 // ClusterInfo contains information about a proxy cluster.
 type ClusterInfo struct {
-	Address          string
-	ConnectedProxies int
+	Address             string
+	ConnectedProxies    int
+	SupportsCustomPorts bool
 }
 
 // ProxyServiceServer implements the ProxyService gRPC server
@@ -66,6 +69,9 @@ type ProxyServiceServer struct {
 
 	// Manager for reverse proxy operations
 	reverseProxyManager reverseproxy.Manager
+
+	// Manager for port mapping operations
+	portMappingManager portmapping.Manager
 
 	// Manager for peers
 	peersManager peers.Manager
@@ -95,12 +101,13 @@ type pkceEntry struct {
 
 // proxyConnection represents a connected proxy
 type proxyConnection struct {
-	proxyID  string
-	address  string
-	stream   proto.ProxyService_GetMappingUpdateServer
-	sendChan chan *proto.GetMappingUpdateResponse
-	ctx      context.Context
-	cancel   context.CancelFunc
+	proxyID      string
+	address      string
+	capabilities *proto.ProxyCapabilities
+	stream       proto.ProxyService_GetMappingUpdateServer
+	sendChan     chan *proto.GetMappingUpdateResponse
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 // NewProxyServiceServer creates a new proxy service server.
@@ -147,6 +154,11 @@ func (s *ProxyServiceServer) SetProxyManager(manager reverseproxy.Manager) {
 	s.reverseProxyManager = manager
 }
 
+// SetPortMappingManager sets the port mapping manager for the gRPC server.
+func (s *ProxyServiceServer) SetPortMappingManager(manager portmapping.Manager) {
+	s.portMappingManager = manager
+}
+
 // GetMappingUpdate handles the control stream with proxy clients
 func (s *ProxyServiceServer) GetMappingUpdate(req *proto.GetMappingUpdateRequest, stream proto.ProxyService_GetMappingUpdateServer) error {
 	ctx := stream.Context()
@@ -170,12 +182,13 @@ func (s *ProxyServiceServer) GetMappingUpdate(req *proto.GetMappingUpdateRequest
 
 	connCtx, cancel := context.WithCancel(ctx)
 	conn := &proxyConnection{
-		proxyID:  proxyID,
-		address:  proxyAddress,
-		stream:   stream,
-		sendChan: make(chan *proto.GetMappingUpdateResponse, 100),
-		ctx:      connCtx,
-		cancel:   cancel,
+		proxyID:      proxyID,
+		address:      proxyAddress,
+		capabilities: req.GetCapabilities(),
+		stream:       stream,
+		sendChan:     make(chan *proto.GetMappingUpdateResponse, 100),
+		ctx:          connCtx,
+		cancel:       cancel,
 	}
 
 	s.connectedProxies.Store(proxyID, conn)
@@ -208,30 +221,24 @@ func (s *ProxyServiceServer) GetMappingUpdate(req *proto.GetMappingUpdateRequest
 	}
 }
 
-// sendSnapshot sends the initial snapshot of services to the connecting proxy.
-// Only services matching the proxy's cluster address are sent.
+// sendSnapshot sends the initial snapshot of services and port mappings to the connecting proxy.
+// Only entries matching the proxy's cluster address are sent.
 func (s *ProxyServiceServer) sendSnapshot(ctx context.Context, conn *proxyConnection) error {
-	services, err := s.reverseProxyManager.GetGlobalServices(ctx)
-	if err != nil {
-		return fmt.Errorf("get services from store: %w", err)
-	}
-
 	if !isProxyAddressValid(conn.address) {
 		return fmt.Errorf("proxy address is invalid")
 	}
 
-	var filtered []*reverseproxy.Service
-	for _, service := range services {
-		if !service.Enabled {
-			continue
-		}
-		if service.ProxyCluster == "" || service.ProxyCluster != conn.address {
-			continue
-		}
-		filtered = append(filtered, service)
+	mappings, err := s.snapshotServiceMappings(ctx, conn)
+	if err != nil {
+		return err
 	}
 
-	if len(filtered) == 0 {
+	pmMappings, err := s.snapshotPortMappings(ctx, conn)
+	if err != nil {
+		return err
+	}
+
+	if len(mappings) == 0 && len(pmMappings) == 0 {
 		if err := conn.stream.Send(&proto.GetMappingUpdateResponse{
 			InitialSyncComplete: true,
 		}); err != nil {
@@ -240,9 +247,43 @@ func (s *ProxyServiceServer) sendSnapshot(ctx context.Context, conn *proxyConnec
 		return nil
 	}
 
-	for i, service := range filtered {
-		// Generate one-time authentication token for each service in the snapshot
-		// Tokens are not persistent on the proxy, so we need to generate new ones on reconnection
+	// Send service mappings. When there are no port mappings, mark the
+	// last service mapping as completing the initial sync.
+	for i, m := range mappings {
+		syncDone := len(pmMappings) == 0 && i == len(mappings)-1
+		if err := conn.stream.Send(&proto.GetMappingUpdateResponse{
+			Mapping:             []*proto.ProxyMapping{m},
+			InitialSyncComplete: syncDone,
+		}); err != nil {
+			return fmt.Errorf("send proxy mapping: %w", err)
+		}
+	}
+
+	// Send port mappings; mark the last message as completing the initial sync.
+	for i, pm := range pmMappings {
+		if err := conn.stream.Send(&proto.GetMappingUpdateResponse{
+			PortMapping:         []*proto.PortMappingUpdate{pm},
+			InitialSyncComplete: i == len(pmMappings)-1,
+		}); err != nil {
+			return fmt.Errorf("send port mapping: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func (s *ProxyServiceServer) snapshotServiceMappings(ctx context.Context, conn *proxyConnection) ([]*proto.ProxyMapping, error) {
+	services, err := s.reverseProxyManager.GetGlobalServices(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get services from store: %w", err)
+	}
+
+	var mappings []*proto.ProxyMapping
+	for _, service := range services {
+		if !service.Enabled || service.ProxyCluster == "" || service.ProxyCluster != conn.address {
+			continue
+		}
+
 		token, err := s.tokenStore.GenerateToken(service.AccountID, service.ID, 5*time.Minute)
 		if err != nil {
 			log.WithFields(log.Fields{
@@ -252,25 +293,45 @@ func (s *ProxyServiceServer) sendSnapshot(ctx context.Context, conn *proxyConnec
 			continue
 		}
 
-		if err := conn.stream.Send(&proto.GetMappingUpdateResponse{
-			Mapping: []*proto.ProxyMapping{
-				service.ToProtoMapping(
-					reverseproxy.Create, // Initial snapshot, all records are "new" for the proxy.
-					token,
-					s.GetOIDCValidationConfig(),
-				),
-			},
-			InitialSyncComplete: i == len(filtered)-1,
-		}); err != nil {
-			log.WithFields(log.Fields{
-				"domain":  service.Domain,
-				"account": service.AccountID,
-			}).WithError(err).Error("failed to send proxy mapping")
-			return fmt.Errorf("send proxy mapping: %w", err)
-		}
+		m := service.ToProtoMapping(reverseproxy.Create, token, s.GetOIDCValidationConfig())
+		mappings = append(mappings, m)
+	}
+	return mappings, nil
+}
+
+func (s *ProxyServiceServer) snapshotPortMappings(ctx context.Context, conn *proxyConnection) ([]*proto.PortMappingUpdate, error) {
+	if s.portMappingManager == nil {
+		return nil, nil
 	}
 
-	return nil
+	supportsCustomPorts := conn.capabilities != nil && conn.capabilities.SupportsCustomPorts
+	if !supportsCustomPorts {
+		return nil, nil
+	}
+
+	pms, err := s.portMappingManager.GetGlobalPortMappings(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get port mappings from store: %w", err)
+	}
+
+	var result []*proto.PortMappingUpdate
+	for _, pm := range pms {
+		if !pm.Enabled || pm.ProxyCluster == "" || pm.ProxyCluster != conn.address {
+			continue
+		}
+
+		token, err := s.tokenStore.GenerateToken(pm.AccountID, pm.ID, 5*time.Minute)
+		if err != nil {
+			log.WithFields(log.Fields{
+				"port_mapping": pm.Name,
+				"account":      pm.AccountID,
+			}).WithError(err).Error("failed to generate auth token for port mapping snapshot")
+			continue
+		}
+
+		result = append(result, pm.ToProto(proto.ProxyMappingUpdateType_UPDATE_TYPE_CREATED, token))
+	}
+	return result, nil
 }
 
 // isProxyAddressValid validates a proxy address
@@ -283,8 +344,8 @@ func isProxyAddressValid(addr string) bool {
 func (s *ProxyServiceServer) sender(conn *proxyConnection, errChan chan<- error) {
 	for {
 		select {
-		case msg := <-conn.sendChan:
-			if err := conn.stream.Send(msg); err != nil {
+		case resp := <-conn.sendChan:
+			if err := conn.stream.Send(resp); err != nil {
 				errChan <- err
 				return
 			}
@@ -339,12 +400,12 @@ func (s *ProxyServiceServer) SendServiceUpdate(update *proto.GetMappingUpdateRes
 	log.Debugf("Broadcasting service update to all connected proxy servers")
 	s.connectedProxies.Range(func(key, value interface{}) bool {
 		conn := value.(*proxyConnection)
-		msg := s.perProxyMessage(update, conn.proxyID)
-		if msg == nil {
+		resp := s.perProxyMessage(update, conn.proxyID)
+		if resp == nil {
 			return true
 		}
 		select {
-		case conn.sendChan <- msg:
+		case conn.sendChan <- resp:
 			log.Debugf("Sent service update to proxy server %s", conn.proxyID)
 		default:
 			log.Warnf("Failed to send service update to proxy server %s (channel full)", conn.proxyID)
@@ -431,12 +492,12 @@ func (s *ProxyServiceServer) SendServiceUpdateToCluster(update *proto.GetMapping
 		proxyID := key.(string)
 		if connVal, ok := s.connectedProxies.Load(proxyID); ok {
 			conn := connVal.(*proxyConnection)
-			msg := s.perProxyMessage(update, proxyID)
-			if msg == nil {
+			resp := s.perProxyMessage(update, proxyID)
+			if resp == nil {
 				return true
 			}
 			select {
-			case conn.sendChan <- msg:
+			case conn.sendChan <- resp:
 				log.Debugf("Sent service update to proxy %s in cluster %s", proxyID, clusterAddr)
 			default:
 				log.Warnf("Failed to send service update to proxy %s in cluster %s (channel full)", proxyID, clusterAddr)
@@ -444,6 +505,95 @@ func (s *ProxyServiceServer) SendServiceUpdateToCluster(update *proto.GetMapping
 		}
 		return true
 	})
+}
+
+// SendPortMappingUpdateToCluster sends a port mapping update to all proxy servers in a specific cluster.
+// If clusterAddr is empty, broadcasts to all connected proxy servers.
+func (s *ProxyServiceServer) SendPortMappingUpdateToCluster(update *proto.PortMappingUpdate, clusterAddr string) {
+	if clusterAddr == "" {
+		s.sendPortMappingUpdateToAll(update)
+		return
+	}
+
+	proxySet, ok := s.clusterProxies.Load(clusterAddr)
+	if !ok {
+		log.Debugf("No proxies connected for cluster %s", clusterAddr)
+		return
+	}
+
+	log.Debugf("Sending port mapping update to cluster %s", clusterAddr)
+	proxySet.(*sync.Map).Range(func(key, _ interface{}) bool {
+		proxyID := key.(string)
+		if connVal, ok := s.connectedProxies.Load(proxyID); ok {
+			conn := connVal.(*proxyConnection)
+			if conn.capabilities == nil || !conn.capabilities.SupportsCustomPorts {
+				return true
+			}
+			msg := s.perProxyPortMappingMessage(update, proxyID)
+			if msg == nil {
+				return true
+			}
+			resp := &proto.GetMappingUpdateResponse{PortMapping: []*proto.PortMappingUpdate{msg}}
+			select {
+			case conn.sendChan <- resp:
+				log.Debugf("Sent port mapping update %s to proxy %s in cluster %s", update.Id, proxyID, clusterAddr)
+			default:
+				log.Warnf("failed to send port mapping update to proxy %s in cluster %s (channel full)", proxyID, clusterAddr)
+			}
+		}
+		return true
+	})
+}
+
+func (s *ProxyServiceServer) sendPortMappingUpdateToAll(update *proto.PortMappingUpdate) {
+	s.connectedProxies.Range(func(key, value interface{}) bool {
+		conn := value.(*proxyConnection)
+		if conn.capabilities == nil || !conn.capabilities.SupportsCustomPorts {
+			return true
+		}
+		msg := s.perProxyPortMappingMessage(update, conn.proxyID)
+		if msg == nil {
+			return true
+		}
+		resp := &proto.GetMappingUpdateResponse{PortMapping: []*proto.PortMappingUpdate{msg}}
+		select {
+		case conn.sendChan <- resp:
+			log.Debugf("Sent port mapping update %s to proxy %s", update.Id, conn.proxyID)
+		default:
+			log.Warnf("failed to send port mapping update to proxy %s (channel full)", conn.proxyID)
+		}
+		return true
+	})
+}
+
+// perProxyPortMappingMessage returns a copy of the update with a fresh one-time token for
+// create/update operations. For delete operations the original message is returned unchanged.
+func (s *ProxyServiceServer) perProxyPortMappingMessage(update *proto.PortMappingUpdate, proxyID string) *proto.PortMappingUpdate {
+	if update.Type == proto.ProxyMappingUpdateType_UPDATE_TYPE_REMOVED || update.AccountId == "" {
+		return update
+	}
+
+	token, err := s.tokenStore.GenerateToken(update.AccountId, update.Id, 5*time.Minute)
+	if err != nil {
+		log.Warnf("failed to generate token for proxy %s port mapping: %v", proxyID, err)
+		return nil
+	}
+
+	cp := &proto.PortMappingUpdate{
+		Type:          update.Type,
+		Id:            update.Id,
+		AccountId:     update.AccountId,
+		Name:          update.Name,
+		Protocol:      update.Protocol,
+		ListenPort:    update.ListenPort,
+		TargetAddress: update.TargetAddress,
+		TargetId:      update.TargetId,
+		TargetType:    update.TargetType,
+		TargetPort:    update.TargetPort,
+		ProxyProtocol: update.ProxyProtocol,
+		AuthToken:     token,
+	}
+	return cp
 }
 
 // perProxyMessage returns a copy of update with a fresh one-time token for
@@ -487,31 +637,44 @@ func shallowCloneMapping(m *proto.ProxyMapping) *proto.ProxyMapping {
 		Auth:             m.Auth,
 		PassHostHeader:   m.PassHostHeader,
 		RewriteRedirects: m.RewriteRedirects,
+		Tls:              m.Tls,
 	}
 }
 
 // GetAvailableClusters returns information about all connected proxy clusters.
+// SupportsCustomPorts is true if any proxy in the cluster reports support.
 func (s *ProxyServiceServer) GetAvailableClusters() []ClusterInfo {
-	clusterCounts := make(map[string]int)
+	type clusterStats struct {
+		count               int
+		supportsCustomPorts bool
+	}
+	stats := make(map[string]*clusterStats)
 	s.clusterProxies.Range(func(key, value interface{}) bool {
 		clusterAddr := key.(string)
 		proxySet := value.(*sync.Map)
-		count := 0
-		proxySet.Range(func(_, _ interface{}) bool {
-			count++
+		st := &clusterStats{}
+		proxySet.Range(func(proxyIDVal, _ interface{}) bool {
+			st.count++
+			if connVal, ok := s.connectedProxies.Load(proxyIDVal); ok {
+				conn := connVal.(*proxyConnection)
+				if conn.capabilities != nil && conn.capabilities.SupportsCustomPorts {
+					st.supportsCustomPorts = true
+				}
+			}
 			return true
 		})
-		if count > 0 {
-			clusterCounts[clusterAddr] = count
+		if st.count > 0 {
+			stats[clusterAddr] = st
 		}
 		return true
 	})
 
-	clusters := make([]ClusterInfo, 0, len(clusterCounts))
-	for addr, count := range clusterCounts {
+	clusters := make([]ClusterInfo, 0, len(stats))
+	for addr, st := range stats {
 		clusters = append(clusters, ClusterInfo{
-			Address:          addr,
-			ConnectedProxies: count,
+			Address:             addr,
+			ConnectedProxies:    st.count,
+			SupportsCustomPorts: st.supportsCustomPorts,
 		})
 	}
 	return clusters
@@ -604,53 +767,80 @@ func (s *ProxyServiceServer) generateSessionToken(ctx context.Context, authentic
 	return token, nil
 }
 
-// SendStatusUpdate handles status updates from proxy clients
+// SendStatusUpdate handles status updates from proxy clients.
+// The same RPC is used for both service and port mapping status updates.
 func (s *ProxyServiceServer) SendStatusUpdate(ctx context.Context, req *proto.SendStatusUpdateRequest) (*proto.SendStatusUpdateResponse, error) {
 	accountID := req.GetAccountId()
-	serviceID := req.GetServiceId()
+	resourceID := req.GetServiceId()
 	protoStatus := req.GetStatus()
 	certificateIssued := req.GetCertificateIssued()
 
 	log.WithFields(log.Fields{
-		"service_id":         serviceID,
+		"resource_id":        resourceID,
 		"account_id":         accountID,
 		"status":             protoStatus,
 		"certificate_issued": certificateIssued,
 		"error_message":      req.GetErrorMessage(),
 	}).Debug("Status update from proxy server")
 
-	if serviceID == "" || accountID == "" {
-		return nil, status.Errorf(codes.InvalidArgument, "service_id and account_id are required")
-	}
-
-	if certificateIssued {
-		if err := s.reverseProxyManager.SetCertificateIssuedAt(ctx, accountID, serviceID); err != nil {
-			log.WithContext(ctx).WithError(err).Error("failed to set certificate issued timestamp")
-			return nil, status.Errorf(codes.Internal, "update certificate timestamp: %v", err)
-		}
-		log.WithFields(log.Fields{
-			"service_id": serviceID,
-			"account_id": accountID,
-		}).Info("Certificate issued timestamp updated")
+	if resourceID == "" || accountID == "" {
+		return nil, status.Errorf(codes.InvalidArgument, "resource_id and account_id are required")
 	}
 
 	internalStatus := protoStatusToInternal(protoStatus)
 
-	if err := s.reverseProxyManager.SetStatus(ctx, accountID, serviceID, internalStatus); err != nil {
-		log.WithContext(ctx).WithError(err).Error("failed to update service status")
-		return nil, status.Errorf(codes.Internal, "update service status: %v", err)
+	// Try service first; if not found, try port mapping.
+	err := s.reverseProxyManager.SetStatus(ctx, accountID, resourceID, internalStatus)
+	if err != nil {
+		sErr, isNbErr := nbstatus.FromError(err)
+		if !isNbErr || sErr.Type() != nbstatus.NotFound {
+			log.WithContext(ctx).WithError(err).Error("failed to update service status")
+			return nil, status.Errorf(codes.Internal, "update service status: %v", err)
+		}
+
+		if s.portMappingManager == nil {
+			return nil, status.Errorf(codes.NotFound, "resource %s not found", resourceID)
+		}
+
+		pmStatus := protoStatusToPortMappingStatus(protoStatus)
+		pmErr := s.portMappingManager.SetStatus(ctx, accountID, resourceID, pmStatus)
+		if pmErr != nil {
+			if pmSErr, ok := nbstatus.FromError(pmErr); ok && pmSErr.Type() == nbstatus.NotFound {
+				return nil, status.Errorf(codes.NotFound, "resource %s not found", resourceID)
+			}
+			log.WithContext(ctx).WithError(pmErr).Error("failed to update port mapping status")
+			return nil, status.Errorf(codes.Internal, "update status: %v", pmErr)
+		}
+
+		log.WithFields(log.Fields{
+			"port_mapping_id": resourceID,
+			"account_id":      accountID,
+			"status":          pmStatus,
+		}).Info("Port mapping status updated")
+		return &proto.SendStatusUpdateResponse{}, nil
+	}
+
+	if certificateIssued {
+		if err := s.reverseProxyManager.SetCertificateIssuedAt(ctx, accountID, resourceID); err != nil {
+			log.WithContext(ctx).WithError(err).Error("failed to set certificate issued timestamp")
+			return nil, status.Errorf(codes.Internal, "update certificate timestamp: %v", err)
+		}
+		log.WithFields(log.Fields{
+			"resource_id": resourceID,
+			"account_id":  accountID,
+		}).Info("Certificate issued timestamp updated")
 	}
 
 	log.WithFields(log.Fields{
-		"service_id": serviceID,
-		"account_id": accountID,
-		"status":     internalStatus,
+		"resource_id": resourceID,
+		"account_id":  accountID,
+		"status":      internalStatus,
 	}).Info("Service status updated")
 
 	return &proto.SendStatusUpdateResponse{}, nil
 }
 
-// protoStatusToInternal maps proto status to internal status
+// protoStatusToInternal maps proto status to internal service status.
 func protoStatusToInternal(protoStatus proto.ProxyStatus) reverseproxy.ProxyStatus {
 	switch protoStatus {
 	case proto.ProxyStatus_PROXY_STATUS_PENDING:
@@ -667,6 +857,21 @@ func protoStatusToInternal(protoStatus proto.ProxyStatus) reverseproxy.ProxyStat
 		return reverseproxy.StatusError
 	default:
 		return reverseproxy.StatusError
+	}
+}
+
+// protoStatusToPortMappingStatus maps proto status to port mapping status.
+// Port mappings have no certificate stages.
+func protoStatusToPortMappingStatus(protoStatus proto.ProxyStatus) portmapping.Status {
+	switch protoStatus {
+	case proto.ProxyStatus_PROXY_STATUS_PENDING:
+		return portmapping.StatusPending
+	case proto.ProxyStatus_PROXY_STATUS_ACTIVE:
+		return portmapping.StatusActive
+	case proto.ProxyStatus_PROXY_STATUS_TUNNEL_NOT_CREATED:
+		return portmapping.StatusTunnelNotCreated
+	default:
+		return portmapping.StatusError
 	}
 }
 

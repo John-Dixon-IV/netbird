@@ -283,6 +283,26 @@ const (
 	PolicyRuleUpdateProtocolUdp        PolicyRuleUpdateProtocol = "udp"
 )
 
+// Defines values for PortMappingMetaStatus.
+const (
+	PortMappingMetaStatusActive           PortMappingMetaStatus = "active"
+	PortMappingMetaStatusError            PortMappingMetaStatus = "error"
+	PortMappingMetaStatusPending          PortMappingMetaStatus = "pending"
+	PortMappingMetaStatusTunnelNotCreated PortMappingMetaStatus = "tunnel_not_created"
+)
+
+// Defines values for PortMappingProtocol.
+const (
+	PortMappingProtocolTcp PortMappingProtocol = "tcp"
+	PortMappingProtocolUdp PortMappingProtocol = "udp"
+)
+
+// Defines values for PortMappingRequestProtocol.
+const (
+	PortMappingRequestProtocolTcp PortMappingRequestProtocol = "tcp"
+	PortMappingRequestProtocolUdp PortMappingRequestProtocol = "udp"
+)
+
 // Defines values for ResourceType.
 const (
 	ResourceTypeDomain ResourceType = "domain"
@@ -2302,6 +2322,97 @@ type PolicyUpdate struct {
 	SourcePostureChecks *[]string `json:"source_posture_checks,omitempty"`
 }
 
+// PortMapping A standalone L4 TCP/UDP port mapping
+// PortMappingTargetType identifies the target type for a port mapping.
+type PortMappingTargetType string
+
+const (
+	PortMappingTargetTypePeer   PortMappingTargetType = "peer"
+	PortMappingTargetTypeHost   PortMappingTargetType = "host"
+	PortMappingTargetTypeSubnet PortMappingTargetType = "subnet"
+)
+
+type PortMapping struct {
+	// Enabled Whether this port mapping is active
+	Enabled bool `json:"enabled"`
+
+	// Id Port mapping identifier
+	Id string `json:"id"`
+
+	// ListenPort Public listen port
+	ListenPort int `json:"listen_port"`
+	Meta       struct {
+		CreatedAt time.Time             `json:"created_at"`
+		Status    PortMappingMetaStatus `json:"status"`
+	} `json:"meta"`
+
+	// Name Human-readable name
+	Name string `json:"name"`
+
+	// Protocol Transport protocol
+	Protocol PortMappingProtocol `json:"protocol"`
+
+	// ProxyCluster Assigned proxy cluster address
+	ProxyCluster *string `json:"proxy_cluster,omitempty"`
+
+	// ProxyProtocol Send PROXY Protocol v2 header (TCP only)
+	ProxyProtocol *bool `json:"proxy_protocol,omitempty"`
+
+	// TargetId ID of the target peer or resource
+	TargetId string `json:"target_id"`
+
+	// TargetType Target type
+	TargetType PortMappingTargetType `json:"target_type"`
+
+	// TargetPort Backend port on the target device
+	TargetPort int `json:"target_port"`
+
+	// TargetHost User-specified host IP for subnet targets
+	TargetHost *string `json:"target_host,omitempty"`
+}
+
+// PortMappingMetaStatus defines model for PortMapping.Meta.Status.
+type PortMappingMetaStatus string
+
+// PortMappingProtocol Transport protocol
+type PortMappingProtocol string
+
+// PortMappingRequest Create or update a port mapping
+type PortMappingRequest struct {
+	// Enabled Whether this port mapping is active
+	Enabled bool `json:"enabled"`
+
+	// ListenPort Public listen port
+	ListenPort int `json:"listen_port"`
+
+	// Name Human-readable name
+	Name string `json:"name"`
+
+	// Protocol Transport protocol
+	Protocol PortMappingRequestProtocol `json:"protocol"`
+
+	// ProxyCluster Optional proxy cluster override
+	ProxyCluster *string `json:"proxy_cluster,omitempty"`
+
+	// ProxyProtocol Send PROXY Protocol v2 header (TCP only)
+	ProxyProtocol *bool `json:"proxy_protocol,omitempty"`
+
+	// TargetId ID of the target peer or resource
+	TargetId string `json:"target_id"`
+
+	// TargetType Target type
+	TargetType PortMappingTargetType `json:"target_type"`
+
+	// TargetPort Backend port on the target device
+	TargetPort int `json:"target_port"`
+
+	// TargetHost User-specified host IP for subnet targets
+	TargetHost *string `json:"target_host,omitempty"`
+}
+
+// PortMappingRequestProtocol Transport protocol
+type PortMappingRequestProtocol string
+
 // PortalResponse defines model for PortalResponse.
 type PortalResponse struct {
 	// SessionId The unique identifier for the customer portal session.
@@ -2458,6 +2569,9 @@ type ProxyCluster struct {
 
 	// ConnectedProxies Number of proxy nodes connected in this cluster
 	ConnectedProxies int `json:"connected_proxies"`
+
+	// SupportsCustomPorts Whether the cluster supports binding arbitrary TCP/UDP ports
+	SupportsCustomPorts bool `json:"supports_custom_ports"`
 }
 
 // Resource defines model for Resource.
@@ -2685,8 +2799,11 @@ type Service struct {
 	// RewriteRedirects When true, Location headers in backend responses are rewritten to replace the backend address with the public-facing domain
 	RewriteRedirects *bool `json:"rewrite_redirects,omitempty"`
 
-	// Targets List of target backends for this service
+	// Targets List of HTTP target backends for this service
 	Targets []ServiceTarget `json:"targets"`
+
+	// Tls TLS passthrough endpoint configuration (SNI-routed)
+	Tls *TLSEndpoint `json:"tls,omitempty"`
 }
 
 // ServiceAuthConfig defines model for ServiceAuthConfig.
@@ -2731,8 +2848,11 @@ type ServiceRequest struct {
 	// RewriteRedirects When true, Location headers in backend responses are rewritten to replace the backend address with the public-facing domain
 	RewriteRedirects *bool `json:"rewrite_redirects,omitempty"`
 
-	// Targets List of target backends for this service
+	// Targets List of HTTP target backends for this service
 	Targets []ServiceTarget `json:"targets"`
+
+	// Tls TLS passthrough endpoint configuration (SNI-routed)
+	Tls *TLSEndpoint `json:"tls,omitempty"`
 }
 
 // ServiceTarget defines model for ServiceTarget.
@@ -2964,6 +3084,39 @@ type Subscription struct {
 
 	// UpdatedAt The date and time when the subscription was last updated.
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// TLSEndpointTargetType identifies the target type for a TLS endpoint.
+type TLSEndpointTargetType string
+
+const (
+	TLSEndpointTargetTypePeer   TLSEndpointTargetType = "peer"
+	TLSEndpointTargetTypeHost   TLSEndpointTargetType = "host"
+	TLSEndpointTargetTypeSubnet TLSEndpointTargetType = "subnet"
+)
+
+// TLSEndpoint TLS passthrough endpoint configuration (SNI-routed)
+type TLSEndpoint struct {
+	// TargetId ID of the target peer or resource
+	TargetId string `json:"target_id"`
+
+	// TargetType Target type
+	TargetType TLSEndpointTargetType `json:"target_type"`
+
+	// TargetPort Backend port on the target device
+	TargetPort int `json:"target_port"`
+
+	// TargetHost User-specified host IP for subnet targets
+	TargetHost *string `json:"target_host,omitempty"`
+
+	// TargetAddress Resolved backend host:port (read-only, computed from target_id)
+	TargetAddress *string `json:"target_address,omitempty"`
+
+	// ListenPort Port to listen on for TLS passthrough
+	ListenPort int `json:"listen_port"`
+
+	// ProxyProtocol Send PROXY Protocol v2 header to backend
+	ProxyProtocol *bool `json:"proxy_protocol,omitempty"`
 }
 
 // TenantGroupResponse defines model for TenantGroupResponse.
@@ -3617,6 +3770,12 @@ type PutApiPostureChecksPostureCheckIdJSONRequestBody = PostureCheckUpdate
 
 // PostApiReverseProxiesDomainsJSONRequestBody defines body for PostApiReverseProxiesDomains for application/json ContentType.
 type PostApiReverseProxiesDomainsJSONRequestBody = ReverseProxyDomainRequest
+
+// PostApiReverseProxiesPortMappingsJSONRequestBody defines body for PostApiReverseProxiesPortMappings for application/json ContentType.
+type PostApiReverseProxiesPortMappingsJSONRequestBody = PortMappingRequest
+
+// PutApiReverseProxiesPortMappingsPortMappingIdJSONRequestBody defines body for PutApiReverseProxiesPortMappingsPortMappingId for application/json ContentType.
+type PutApiReverseProxiesPortMappingsPortMappingIdJSONRequestBody = PortMappingRequest
 
 // PostApiReverseProxiesServicesJSONRequestBody defines body for PostApiReverseProxiesServices for application/json ContentType.
 type PostApiReverseProxiesServicesJSONRequestBody = ServiceRequest

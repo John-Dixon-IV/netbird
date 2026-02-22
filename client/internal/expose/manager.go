@@ -25,6 +25,8 @@ type Request struct {
 	Pin        string
 	Password   string
 	UserGroups []string
+	Cluster    string
+	ListenPort uint16
 }
 
 type ManagementClient interface {

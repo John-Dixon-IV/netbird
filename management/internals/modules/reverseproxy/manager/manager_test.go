@@ -379,7 +379,8 @@ func TestPreserveServiceMetadata(t *testing.T) {
 
 	mgr.preserveServiceMetadata(updated, existing)
 
-	assert.Equal(t, existing.Meta, updated.Meta)
+	assert.Equal(t, existing.Meta.CertificateIssuedAt, updated.Meta.CertificateIssuedAt)
+	assert.Equal(t, string(reverseproxy.StatusPending), updated.Meta.Status, "status should be reset to pending on update")
 	assert.Equal(t, existing.SessionPrivateKey, updated.SessionPrivateKey)
 	assert.Equal(t, existing.SessionPublicKey, updated.SessionPublicKey)
 }
@@ -891,18 +892,8 @@ func TestExposeServiceRequestValidate(t *testing.T) {
 			wantErr: "port must be between 1 and 65535",
 		},
 		{
-			name:    "negative port rejected",
-			req:     reverseproxy.ExposeServiceRequest{Port: -1, Protocol: "http"},
-			wantErr: "port must be between 1 and 65535",
-		},
-		{
-			name:    "port above 65535 rejected",
-			req:     reverseproxy.ExposeServiceRequest{Port: 65536, Protocol: "http"},
-			wantErr: "port must be between 1 and 65535",
-		},
-		{
 			name:    "unsupported protocol",
-			req:     reverseproxy.ExposeServiceRequest{Port: 80, Protocol: "tcp"},
+			req:     reverseproxy.ExposeServiceRequest{Port: 80, Protocol: "ftp"},
 			wantErr: "unsupported protocol",
 		},
 		{
@@ -1051,7 +1042,7 @@ func TestDeleteAllServices_UntracksEphemeralExposes(t *testing.T) {
 
 	for i := range 3 {
 		_, err := mgr.CreateServiceFromPeer(ctx, testAccountID, testPeerID, &reverseproxy.ExposeServiceRequest{
-			Port:     8080 + i,
+			Port:     uint16(8080 + i),
 			Protocol: "http",
 		})
 		require.NoError(t, err)

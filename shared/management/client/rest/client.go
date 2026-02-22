@@ -105,6 +105,12 @@ type Client struct {
 	// Instance NetBird Instance API
 	// see more: https://docs.netbird.io/api/resources/instance
 	Instance *InstanceAPI
+
+	// ReverseProxyServices NetBird reverse proxy services APIs
+	ReverseProxyServices *ReverseProxyServicesAPI
+
+	// PortMappings NetBird reverse proxy port mappings APIs
+	PortMappings *PortMappingsAPI
 }
 
 // New initialize new Client instance using PAT token
@@ -160,6 +166,8 @@ func (c *Client) initialize() {
 	c.IdentityProviders = &IdentityProvidersAPI{c}
 	c.Ingress = &IngressAPI{c}
 	c.Instance = &InstanceAPI{c}
+	c.ReverseProxyServices = &ReverseProxyServicesAPI{c}
+	c.PortMappings = &PortMappingsAPI{c}
 }
 
 // NewRequest creates and executes new management API request

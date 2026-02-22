@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/exp/maps"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -45,12 +46,25 @@ import (
 	"github.com/netbirdio/netbird/proxy/internal/metrics"
 	"github.com/netbirdio/netbird/proxy/internal/proxy"
 	"github.com/netbirdio/netbird/proxy/internal/roundtrip"
+	"github.com/netbirdio/netbird/proxy/internal/netutil"
+	nbtcp "github.com/netbirdio/netbird/proxy/internal/tcp"
 	"github.com/netbirdio/netbird/proxy/internal/types"
+	udprelay "github.com/netbirdio/netbird/proxy/internal/udp"
 	"github.com/netbirdio/netbird/proxy/web"
 	"github.com/netbirdio/netbird/shared/management/domain"
 	"github.com/netbirdio/netbird/shared/management/proto"
 	"github.com/netbirdio/netbird/util/embeddedroots"
 )
+
+// serviceID is a typed key for service lookups.
+type serviceID = string
+
+// portRouter bundles a per-port Router with its listener and cancel func.
+type portRouter struct {
+	router   *nbtcp.Router
+	listener net.Listener
+	cancel   context.CancelFunc
+}
 
 type Server struct {
 	mgmtClient    proto.ProxyServiceClient
@@ -64,6 +78,14 @@ type Server struct {
 	healthServer  *health.Server
 	healthChecker *health.Checker
 	meter         *metrics.Metrics
+	mainRouter    *nbtcp.Router
+	mainPort      uint16
+	udpMu         sync.Mutex
+	udpRelays     map[serviceID]*udprelay.Relay
+	portMu        sync.RWMutex
+	portRouters   map[uint16]*portRouter
+	svcPorts      map[serviceID][]uint16
+	portRouterWg  sync.WaitGroup
 
 	// hijackTracker tracks hijacked connections (e.g. WebSocket upgrades)
 	// so they can be closed during graceful shutdown, since http.Server.Shutdown
@@ -116,10 +138,14 @@ type Server struct {
 	ProxyProtocol bool
 	// PreSharedKey used for tunnel between proxy and peers (set globally not per account)
 	PreSharedKey string
+	// SupportsCustomPorts indicates whether the proxy can bind arbitrary
+	// ports for UDP relay and future TCP passthrough. Shared cloud proxies
+	// behind load balancers should set this to false.
+	SupportsCustomPorts bool
 }
 
-// NotifyStatus sends a status update to management about tunnel connectivity
-func (s *Server) NotifyStatus(ctx context.Context, accountID, serviceID, domain string, connected bool) error {
+// NotifyStatus sends a status update to management about tunnel connectivity.
+func (s *Server) NotifyStatus(ctx context.Context, accountID, serviceID string, connected bool) error {
 	status := proto.ProxyStatus_PROXY_STATUS_TUNNEL_NOT_CREATED
 	if connected {
 		status = proto.ProxyStatus_PROXY_STATUS_ACTIVE
@@ -147,6 +173,9 @@ func (s *Server) NotifyCertificateIssued(ctx context.Context, accountID, service
 
 func (s *Server) ListenAndServe(ctx context.Context, addr string) (err error) {
 	s.initDefaults()
+	s.udpRelays = make(map[serviceID]*udprelay.Relay)
+	s.portRouters = make(map[uint16]*portRouter)
+	s.svcPorts = make(map[serviceID][]uint16)
 
 	reg := prometheus.NewRegistry()
 	s.meter = metrics.New(reg)
@@ -201,14 +230,8 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) (err error) {
 	handler = s.meter.Middleware(handler)
 	handler = s.hijackTracker.Middleware(handler)
 
-	// Start the reverse proxy HTTPS server.
-	s.https = &http.Server{
-		Addr:      addr,
-		Handler:   handler,
-		TLSConfig: tlsConfig,
-		ErrorLog:  newHTTPServerLogger(s.Logger, logtagValueHTTPS),
-	}
-
+	// Start a raw TCP listener; the SNI router peeks at ClientHello
+	// and routes to either the HTTP handler or a TCP relay.
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
@@ -217,11 +240,29 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) (err error) {
 	if s.ProxyProtocol {
 		ln = s.wrapProxyProtocol(ln)
 	}
+	s.mainPort = uint16(ln.Addr().(*net.TCPAddr).Port) //nolint:gosec // port from OS is always valid
+
+	// Set up the SNI router for TCP/HTTP multiplexing on the main port.
+	s.mainRouter = nbtcp.NewRouter(s.Logger, s.resolveDialFunc, ln.Addr())
+
+	// The HTTP server uses the chanListener fed by the SNI router.
+	s.https = &http.Server{
+		Addr:      addr,
+		Handler:   handler,
+		TLSConfig: tlsConfig,
+		ErrorLog:  newHTTPServerLogger(s.Logger, logtagValueHTTPS),
+	}
 
 	httpsErr := make(chan error, 1)
 	go func() {
-		s.Logger.Debugf("starting reverse proxy server on %s", addr)
-		httpsErr <- s.https.ServeTLS(ln, "", "")
+		s.Logger.Debug("starting HTTPS server on SNI router HTTP channel")
+		httpsErr <- s.https.ServeTLS(s.mainRouter.HTTPListener(), "", "")
+	}()
+
+	routerErr := make(chan error, 1)
+	go func() {
+		s.Logger.Debugf("starting SNI router on %s", addr)
+		routerErr <- s.mainRouter.Serve(ctx, ln)
 	}()
 
 	select {
@@ -229,6 +270,12 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) (err error) {
 		s.shutdownServices()
 		if !errors.Is(err, http.ErrServerClosed) {
 			return fmt.Errorf("https server: %w", err)
+		}
+		return nil
+	case err := <-routerErr:
+		s.shutdownServices()
+		if err != nil {
+			return fmt.Errorf("SNI router: %w", err)
 		}
 		return nil
 	case <-ctx.Done():
@@ -478,6 +525,13 @@ func (s *Server) gracefulShutdown() {
 		s.Logger.Infof("closed %d hijacked connection(s)", n)
 	}
 
+	// Drain the main router's active relay connections.
+	if s.mainRouter != nil {
+		if ok := s.mainRouter.Drain(shutdownDrainTimeout); !ok {
+			s.Logger.Warn("timed out draining main router relay connections")
+		}
+	}
+
 	// Step 5: Stop all remaining background services.
 	s.shutdownServices()
 	s.Logger.Info("graceful shutdown complete")
@@ -522,7 +576,169 @@ func (s *Server) shutdownServices() {
 		}()
 	}
 
+	// Close all UDP relays.
+	s.udpMu.Lock()
+	for id, relay := range s.udpRelays {
+		relay.Close()
+		delete(s.udpRelays, id)
+	}
+	s.udpMu.Unlock()
+
+	// Close all per-port routers.
+	s.portMu.Lock()
+	for port, pr := range s.portRouters {
+		pr.cancel()
+		if err := pr.listener.Close(); err != nil {
+			s.Logger.Debugf("close listener on port %d: %v", port, err)
+		}
+		delete(s.portRouters, port)
+	}
+	maps.Clear(s.svcPorts)
+	s.portMu.Unlock()
+
+	// Wait for per-port router serve goroutines to exit.
+	s.portRouterWg.Wait()
+
 	wg.Wait()
+}
+
+// resolveDialFunc returns a DialContextFunc that dials through the
+// WireGuard tunnel for the given account.
+func (s *Server) resolveDialFunc(accountID types.AccountID) (types.DialContextFunc, error) {
+	client, ok := s.netbird.GetClient(accountID)
+	if !ok {
+		return nil, fmt.Errorf("no client for account %s", accountID)
+	}
+	return client.DialContext, nil
+}
+
+// notifyError reports a resource error back to management so it can be
+// surfaced to the user (e.g. port bind failure, dialer resolution error).
+func (s *Server) notifyError(ctx context.Context, mapping *proto.ProxyMapping, err error) {
+	s.sendStatusUpdate(ctx, mapping.GetAccountId(), mapping.GetId(), proto.ProxyStatus_PROXY_STATUS_ERROR, err)
+}
+
+// notifyPortMappingError reports a port mapping error back to management.
+func (s *Server) notifyPortMappingError(ctx context.Context, pm *proto.PortMappingUpdate, err error) {
+	s.sendStatusUpdate(ctx, pm.GetAccountId(), pm.GetId(), proto.ProxyStatus_PROXY_STATUS_ERROR, err)
+}
+
+// notifyPortMappingActive reports a successful port mapping setup to management.
+func (s *Server) notifyPortMappingActive(ctx context.Context, pm *proto.PortMappingUpdate) {
+	s.sendStatusUpdate(ctx, pm.GetAccountId(), pm.GetId(), proto.ProxyStatus_PROXY_STATUS_ACTIVE, nil)
+}
+
+// sendStatusUpdate sends a status update for a resource to management.
+func (s *Server) sendStatusUpdate(ctx context.Context, accountID, resourceID string, st proto.ProxyStatus, err error) {
+	req := &proto.SendStatusUpdateRequest{
+		ServiceId: resourceID,
+		AccountId: accountID,
+		Status:    st,
+	}
+	if err != nil {
+		msg := err.Error()
+		req.ErrorMessage = &msg
+	}
+	if _, sendErr := s.mgmtClient.SendStatusUpdate(ctx, req); sendErr != nil {
+		s.Logger.Debugf("failed to send status update for %s: %v", resourceID, sendErr)
+	}
+}
+
+// routerForPort returns the router that handles the given listen port. If port
+// is 0 or matches the main listener port, the main router is returned.
+// Otherwise a new per-port router is created and started.
+func (s *Server) routerForPort(ctx context.Context, port uint16) (*nbtcp.Router, error) {
+	if port == 0 || port == s.mainPort {
+		return s.mainRouter, nil
+	}
+	if !s.SupportsCustomPorts {
+		return nil, fmt.Errorf("custom port %d not supported", port)
+	}
+	return s.getOrCreatePortRouter(ctx, port)
+}
+
+// routerForPortExisting returns the router for the given port without creating
+// one. Returns the main router for port 0 / mainPort, or nil if no per-port
+// router exists.
+func (s *Server) routerForPortExisting(port uint16) *nbtcp.Router {
+	if port == 0 || port == s.mainPort {
+		return s.mainRouter
+	}
+	s.portMu.RLock()
+	pr := s.portRouters[port]
+	s.portMu.RUnlock()
+	if pr != nil {
+		return pr.router
+	}
+	return nil
+}
+
+// getOrCreatePortRouter returns an existing per-port router or creates one
+// with a new TCP listener and starts serving.
+func (s *Server) getOrCreatePortRouter(ctx context.Context, port uint16) (*nbtcp.Router, error) {
+	s.portMu.Lock()
+	defer s.portMu.Unlock()
+
+	if pr, ok := s.portRouters[port]; ok {
+		return pr.router, nil
+	}
+
+	listenAddr := fmt.Sprintf(":%d", port)
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen TCP on %s: %w", listenAddr, err)
+	}
+
+	router := nbtcp.NewPortRouter(s.Logger, s.resolveDialFunc)
+	portCtx, cancel := context.WithCancel(ctx)
+
+	s.portRouters[port] = &portRouter{
+		router:   router,
+		listener: ln,
+		cancel:   cancel,
+	}
+
+	s.portRouterWg.Add(1)
+	go func() {
+		defer s.portRouterWg.Done()
+		if err := router.Serve(portCtx, ln); err != nil {
+			s.Logger.Debugf("port %d router stopped: %v", port, err)
+		}
+	}()
+
+	s.Logger.Debugf("started per-port router on %s", listenAddr)
+	return router, nil
+}
+
+// cleanupPortIfEmpty tears down a per-port router if it has no remaining
+// routes or fallback. The main port is never cleaned up. Active relay
+// connections are drained before the listener is closed.
+func (s *Server) cleanupPortIfEmpty(port uint16) {
+	if port == 0 || port == s.mainPort {
+		return
+	}
+
+	s.portMu.Lock()
+	pr, ok := s.portRouters[port]
+	if !ok || !pr.router.IsEmpty() {
+		s.portMu.Unlock()
+		return
+	}
+
+	// Cancel and close the listener while holding the lock so that
+	// getOrCreatePortRouter sees the entry is gone before we drain.
+	pr.cancel()
+	if err := pr.listener.Close(); err != nil {
+		s.Logger.Debugf("close listener on port %d: %v", port, err)
+	}
+	delete(s.portRouters, port)
+	s.portMu.Unlock()
+
+	// Drain active relay connections outside the lock.
+	if ok := pr.router.Drain(nbtcp.DefaultDrainTimeout); !ok {
+		s.Logger.Warnf("timed out draining relay connections on port %d", port)
+	}
+	s.Logger.Debugf("cleaned up empty per-port router on port %d", port)
 }
 
 func (s *Server) newManagementMappingWorker(ctx context.Context, client proto.ProxyServiceClient) {
@@ -550,6 +766,9 @@ func (s *Server) newManagementMappingWorker(ctx context.Context, client proto.Pr
 			Version:   s.Version,
 			StartedAt: timestamppb.New(s.startTime),
 			Address:   s.ProxyURL,
+			Capabilities: &proto.ProxyCapabilities{
+				SupportsCustomPorts: s.SupportsCustomPorts,
+			},
 		})
 		if err != nil {
 			return fmt.Errorf("create mapping stream: %w", err)
@@ -604,6 +823,7 @@ func (s *Server) handleMappingStream(ctx context.Context, mappingClient proto.Pr
 			}
 			s.Logger.Debug("Received mapping update, starting processing")
 			s.processMappings(ctx, msg.GetMapping())
+			s.processPortMappings(ctx, msg.GetPortMapping())
 			s.Logger.Debug("Processing mapping update completed")
 
 			if !*initialSyncDone && msg.GetInitialSyncComplete() {
@@ -628,19 +848,21 @@ func (s *Server) processMappings(ctx context.Context, mappings []*proto.ProxyMap
 		switch mapping.GetType() {
 		case proto.ProxyMappingUpdateType_UPDATE_TYPE_CREATED:
 			if err := s.addMapping(ctx, mapping); err != nil {
-				// TODO: Retry this? Or maybe notify the management server that this mapping has failed?
 				s.Logger.WithFields(log.Fields{
 					"service_id": mapping.GetId(),
 					"domain":     mapping.GetDomain(),
 					"error":      err,
 				}).Error("Error adding new mapping, ignoring this mapping and continuing processing")
+				s.notifyError(ctx, mapping, err)
 			}
 		case proto.ProxyMappingUpdateType_UPDATE_TYPE_MODIFIED:
-			if err := s.updateMapping(ctx, mapping); err != nil {
+			if err := s.modifyMapping(ctx, mapping); err != nil {
 				s.Logger.WithFields(log.Fields{
 					"service_id": mapping.GetId(),
 					"domain":     mapping.GetDomain(),
-				}).Errorf("failed to update mapping: %v", err)
+					"error":      err,
+				}).Error("failed to modify mapping")
+				s.notifyError(ctx, mapping, err)
 			}
 		case proto.ProxyMappingUpdateType_UPDATE_TYPE_REMOVED:
 			s.removeMapping(ctx, mapping)
@@ -648,26 +870,306 @@ func (s *Server) processMappings(ctx context.Context, mappings []*proto.ProxyMap
 	}
 }
 
+// processPortMappings handles create/modify/remove updates for L4 port mappings.
+func (s *Server) processPortMappings(ctx context.Context, pms []*proto.PortMappingUpdate) {
+	for _, pm := range pms {
+		s.Logger.WithFields(log.Fields{
+			"type":     pm.GetType(),
+			"id":       pm.GetId(),
+			"name":     pm.GetName(),
+			"protocol": pm.GetProtocol(),
+			"port":     pm.GetListenPort(),
+		}).Debug("Processing port mapping update")
+		switch pm.GetType() {
+		case proto.ProxyMappingUpdateType_UPDATE_TYPE_CREATED:
+			if err := s.addPortMapping(ctx, pm); err != nil {
+				s.Logger.WithFields(log.Fields{
+					"id":    pm.GetId(),
+					"error": err,
+				}).Error("failed to add port mapping")
+				s.notifyPortMappingError(ctx, pm, err)
+			}
+		case proto.ProxyMappingUpdateType_UPDATE_TYPE_MODIFIED:
+			if err := s.modifyPortMapping(ctx, pm); err != nil {
+				s.Logger.WithFields(log.Fields{
+					"id":    pm.GetId(),
+					"error": err,
+				}).Error("failed to modify port mapping")
+				s.notifyPortMappingError(ctx, pm, err)
+			}
+		case proto.ProxyMappingUpdateType_UPDATE_TYPE_REMOVED:
+			s.removePortMapping(ctx, pm)
+		}
+	}
+}
+
+// addPortMapping registers a TCP or UDP port mapping and starts the relay.
+func (s *Server) addPortMapping(ctx context.Context, pm *proto.PortMappingUpdate) error {
+	accountID := types.AccountID(pm.GetAccountId())
+	pmID := pm.GetId()
+	authToken := pm.GetAuthToken()
+	svcKey := roundtrip.PortMappingServiceKey(pmID)
+
+	if err := s.netbird.AddPeer(ctx, accountID, svcKey, authToken, pmID); err != nil {
+		return fmt.Errorf("create peer for port mapping %s: %w", pmID, err)
+	}
+
+	if err := s.setupPortMappingRelays(ctx, pm); err != nil {
+		if rmErr := s.netbird.RemovePeer(ctx, accountID, svcKey); rmErr != nil {
+			s.Logger.WithField("id", pmID).WithError(rmErr).Debug("failed to clean up peer after port mapping error")
+		}
+		return err
+	}
+
+	s.Logger.WithFields(log.Fields{
+		"id":          pmID,
+		"name":        pm.GetName(),
+		"protocol":    pm.GetProtocol(),
+		"listen_port": pm.GetListenPort(),
+		"target":      pm.GetTargetAddress(),
+	}).Info("port mapping added")
+
+	s.notifyPortMappingActive(ctx, pm)
+	return nil
+}
+
+// removePortMapping tears down the relay and WireGuard peer for a port mapping.
+func (s *Server) removePortMapping(ctx context.Context, pm *proto.PortMappingUpdate) {
+	accountID := types.AccountID(pm.GetAccountId())
+	pmID := pm.GetId()
+
+	s.cleanupPortMappingRelays(pmID)
+
+	if err := s.netbird.RemovePeer(ctx, accountID, roundtrip.PortMappingServiceKey(pmID)); err != nil {
+		s.Logger.WithFields(log.Fields{
+			"id":    pmID,
+			"error": err,
+		}).Error("failed to remove peer for port mapping")
+	}
+
+	s.Logger.WithFields(log.Fields{
+		"id":       pmID,
+		"name":     pm.GetName(),
+		"protocol": pm.GetProtocol(),
+	}).Info("port mapping removed")
+}
+
+// modifyPortMapping updates a port mapping in place without tearing down the
+// WireGuard peer. It cleans up old relays and re-creates them from the new state.
+func (s *Server) modifyPortMapping(ctx context.Context, pm *proto.PortMappingUpdate) error {
+	s.cleanupPortMappingRelays(pm.GetId())
+
+	if err := s.setupPortMappingRelays(ctx, pm); err != nil {
+		return err
+	}
+	s.notifyPortMappingActive(ctx, pm)
+	return nil
+}
+
+// cleanupPortMappingRelays removes TCP fallback routes and UDP relays for a
+// port mapping without touching the WireGuard peer.
+func (s *Server) cleanupPortMappingRelays(pmID string) {
+	s.portMu.Lock()
+	entries := s.svcPorts[pmID]
+	delete(s.svcPorts, pmID)
+	s.portMu.Unlock()
+
+	for _, entry := range entries {
+		if router := s.routerForPortExisting(entry); router != nil {
+			router.RemoveFallback()
+		}
+		s.cleanupPortIfEmpty(entry)
+	}
+
+	s.removeUDPRelay(pmID)
+}
+
+// setupPortMappingRelays sets up TCP fallback routes or UDP relays for a port
+// mapping. The WireGuard peer must already exist.
+func (s *Server) setupPortMappingRelays(ctx context.Context, pm *proto.PortMappingUpdate) error {
+	accountID := types.AccountID(pm.GetAccountId())
+	pmID := pm.GetId()
+	protocol := pm.GetProtocol()
+
+	port, err := netutil.ValidatePort(pm.GetListenPort())
+	if err != nil {
+		return fmt.Errorf("port mapping %s: %w", pmID, err)
+	}
+
+	targetAddr := pm.GetTargetAddress()
+	if targetAddr == "" {
+		return fmt.Errorf("empty target address for port mapping %s", pmID)
+	}
+
+	if !s.SupportsCustomPorts {
+		return fmt.Errorf("custom ports not supported on this proxy")
+	}
+
+	if s.WireguardPort != 0 && int(port) == s.WireguardPort {
+		return fmt.Errorf("port %d conflicts with WireGuard port", port)
+	}
+
+	switch protocol {
+	case "tcp":
+		router, err := s.routerForPort(ctx, port)
+		if err != nil {
+			return fmt.Errorf("router for TCP port %d: %w", port, err)
+		}
+		router.SetFallback(nbtcp.Route{
+			Type:          nbtcp.RouteTCP,
+			AccountID:     accountID,
+			ServiceID:     pmID,
+			Target:        targetAddr,
+			ProxyProtocol: pm.GetProxyProtocol(),
+		})
+		s.portMu.Lock()
+		s.svcPorts[pmID] = []uint16{port}
+		s.portMu.Unlock()
+	case "udp":
+		if err := s.addUDPRelay(ctx, accountID, pmID, targetAddr, port); err != nil {
+			return fmt.Errorf("UDP relay for port mapping %s: %w", pmID, err)
+		}
+	default:
+		return fmt.Errorf("unsupported protocol %q for port mapping %s", protocol, pmID)
+	}
+	return nil
+}
+
+// addMapping registers an HTTP and/or TLS passthrough service mapping.
 func (s *Server) addMapping(ctx context.Context, mapping *proto.ProxyMapping) error {
 	d := domain.Domain(mapping.GetDomain())
 	accountID := types.AccountID(mapping.GetAccountId())
-	serviceID := mapping.GetId()
+	svcID := mapping.GetId()
 	authToken := mapping.GetAuthToken()
 
-	if err := s.netbird.AddPeer(ctx, accountID, d, authToken, serviceID); err != nil {
+	if err := s.netbird.AddPeer(ctx, accountID, roundtrip.DomainServiceKey(string(d)), authToken, svcID); err != nil {
 		return fmt.Errorf("create peer for domain %q: %w", d, err)
 	}
-	if s.acme != nil {
-		s.acme.AddDomain(d, string(accountID), serviceID)
+
+	if err := s.setupMappingRoutes(ctx, mapping); err != nil {
+		s.removeMapping(ctx, mapping)
+		return err
+	}
+	return nil
+}
+
+// modifyMapping updates a service mapping in place without tearing down the
+// WireGuard peer. It cleans up old routes and re-applies them from the new
+// mapping state so that endpoint type changes (HTTP↔TLS) are handled.
+func (s *Server) modifyMapping(ctx context.Context, mapping *proto.ProxyMapping) error {
+	s.cleanupMappingRoutes(mapping)
+	if err := s.setupMappingRoutes(ctx, mapping); err != nil {
+		// Only clean up routes, not the WireGuard peer — a modify failure
+		// should not tear down the underlying tunnel.
+		s.cleanupMappingRoutes(mapping)
+		return err
+	}
+	return nil
+}
+
+// setupMappingRoutes configures HTTP reverse proxy, auth, ACME, and TLS
+// passthrough routes for the given service mapping. The WireGuard peer must
+// already exist.
+func (s *Server) setupMappingRoutes(ctx context.Context, mapping *proto.ProxyMapping) error {
+	d := domain.Domain(mapping.GetDomain())
+	accountID := types.AccountID(mapping.GetAccountId())
+	svcID := mapping.GetId()
+
+	var ports []uint16
+
+	// HTTP targets
+	if len(mapping.GetPath()) > 0 {
+		if s.acme != nil {
+			s.acme.AddDomain(d, string(accountID), svcID)
+		}
+		s.mainRouter.AddRoute(mapping.GetDomain(), nbtcp.Route{
+			Type:      nbtcp.RouteHTTP,
+			AccountID: accountID,
+			ServiceID: svcID,
+		})
+		if err := s.updateMapping(ctx, mapping); err != nil {
+			return fmt.Errorf("update mapping for domain %q: %w", d, err)
+		}
 	}
 
-	// Pass the mapping through to the update function to avoid duplicating the
-	// setup, currently update is simply a subset of this function, so this
-	// separation makes sense...to me at least.
-	if err := s.updateMapping(ctx, mapping); err != nil {
-		s.removeMapping(ctx, mapping)
-		return fmt.Errorf("update mapping for domain %q: %w", d, err)
+	// TLS passthrough — SNI-routed on the specified listen port
+	if tls := mapping.GetTls(); tls != nil {
+		tlsPort, err := netutil.ValidatePort(tls.ListenPort)
+		if err != nil {
+			return fmt.Errorf("TLS endpoint for service %s: %w", svcID, err)
+		}
+		if tlsPort != s.mainPort && !s.SupportsCustomPorts {
+			return fmt.Errorf("custom port %d not supported on this proxy", tlsPort)
+		}
+		{
+			router, err := s.routerForPort(ctx, tlsPort)
+			if err != nil {
+				return fmt.Errorf("router for TLS port %d: %w", tlsPort, err)
+			}
+			router.AddRoute(mapping.GetDomain(), nbtcp.Route{
+				Type:          nbtcp.RouteTCP,
+				AccountID:     accountID,
+				ServiceID:     svcID,
+				Target:        tls.TargetAddress,
+				ProxyProtocol: tls.ProxyProtocol,
+			})
+			if tlsPort != s.mainPort {
+				ports = append(ports, tlsPort)
+			}
+			s.Logger.WithFields(log.Fields{
+				"domain":  d,
+				"target":  tls.TargetAddress,
+				"port":    tlsPort,
+				"service": svcID,
+			}).Info("TLS passthrough mapping added")
+		}
 	}
+
+	if len(ports) > 0 {
+		s.portMu.Lock()
+		s.svcPorts[svcID] = ports
+		s.portMu.Unlock()
+	}
+
+	return nil
+}
+
+// addUDPRelay starts a UDP relay on the specified listen port.
+func (s *Server) addUDPRelay(ctx context.Context, accountID types.AccountID, svcID, targetAddress string, listenPort uint16) error {
+	if s.WireguardPort != 0 && int(listenPort) == s.WireguardPort {
+		return fmt.Errorf("UDP port %d conflicts with WireGuard port", listenPort)
+	}
+
+	// Close existing relay if present (idempotent re-add).
+	s.removeUDPRelay(svcID)
+
+	listenAddr := fmt.Sprintf(":%d", listenPort)
+
+	listener, err := net.ListenPacket("udp", listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen UDP on %s: %w", listenAddr, err)
+	}
+
+	dialFn, err := s.resolveDialFunc(accountID)
+	if err != nil {
+		_ = listener.Close()
+		return fmt.Errorf("resolve dialer for UDP: %w", err)
+	}
+
+	entry := s.Logger.WithFields(log.Fields{
+		"target":      targetAddress,
+		"listen_port": listenPort,
+		"service_id":  svcID,
+	})
+
+	relay := udprelay.NewRelay(ctx, entry, listener, targetAddress, dialFn, 0)
+
+	s.udpMu.Lock()
+	s.udpRelays[svcID] = relay
+	s.udpMu.Unlock()
+
+	go relay.Serve()
+	entry.Info("UDP relay added")
 	return nil
 }
 
@@ -692,35 +1194,83 @@ func (s *Server) updateMapping(ctx context.Context, mapping *proto.ProxyMapping)
 	if err := s.auth.AddDomain(mapping.GetDomain(), schemes, mapping.GetAuth().GetSessionKey(), maxSessionAge, mapping.GetAccountId(), mapping.GetId()); err != nil {
 		return fmt.Errorf("auth setup for domain %s: %w", mapping.GetDomain(), err)
 	}
-	s.proxy.AddMapping(s.protoToMapping(mapping))
-	s.meter.AddMapping(s.protoToMapping(mapping))
+	m := s.protoToMapping(ctx, mapping)
+	s.proxy.AddMapping(m)
+	s.meter.AddMapping(m)
 	return nil
 }
 
+// removeMapping tears down HTTP/TLS routes and the WireGuard peer for a service.
+// All cleanup operations are idempotent so we clean unconditionally rather than
+// inspecting the mapping fields — during updates the mapping reflects the NEW
+// state and would skip cleanup for removed endpoint types.
 func (s *Server) removeMapping(ctx context.Context, mapping *proto.ProxyMapping) {
 	d := domain.Domain(mapping.GetDomain())
 	accountID := types.AccountID(mapping.GetAccountId())
-	if err := s.netbird.RemovePeer(ctx, accountID, d); err != nil {
+	if err := s.netbird.RemovePeer(ctx, accountID, roundtrip.DomainServiceKey(string(d))); err != nil {
 		s.Logger.WithFields(log.Fields{
 			"account_id": accountID,
 			"domain":     d,
 			"error":      err,
 		}).Error("Error removing NetBird peer connection for domain, continuing additional domain cleanup but peer connection may still exist")
 	}
+
+	s.cleanupMappingRoutes(mapping)
+}
+
+// cleanupMappingRoutes removes HTTP/TLS routes and custom port state for a
+// service without touching the WireGuard peer. This is used for both full
+// removal and in-place modification of mappings.
+func (s *Server) cleanupMappingRoutes(mapping *proto.ProxyMapping) {
+	d := domain.Domain(mapping.GetDomain())
+	svcID := mapping.GetId()
+	host := mapping.GetDomain()
+
 	if s.acme != nil {
 		s.acme.RemoveDomain(d)
 	}
-	s.auth.RemoveDomain(mapping.GetDomain())
-	s.proxy.RemoveMapping(s.protoToMapping(mapping))
-	s.meter.RemoveMapping(s.protoToMapping(mapping))
+	s.auth.RemoveDomain(host)
+	if s.proxy.RemoveMapping(proxy.Mapping{Host: host}) {
+		s.meter.RemoveMapping(proxy.Mapping{Host: host})
+	}
+
+	// Remove SNI route from the main router (covers both HTTP and main-port TLS).
+	s.mainRouter.RemoveRoute(host)
+
+	// Extract and delete tracked custom-port entries atomically.
+	s.portMu.Lock()
+	entries := s.svcPorts[svcID]
+	delete(s.svcPorts, svcID)
+	s.portMu.Unlock()
+
+	for _, entry := range entries {
+		if router := s.routerForPortExisting(entry); router != nil {
+			router.RemoveRoute(host)
+		}
+		s.cleanupPortIfEmpty(entry)
+	}
 }
 
-func (s *Server) protoToMapping(mapping *proto.ProxyMapping) proxy.Mapping {
+// removeUDPRelay stops and removes a UDP relay by service ID.
+func (s *Server) removeUDPRelay(svcID string) {
+	s.udpMu.Lock()
+	relay, ok := s.udpRelays[svcID]
+	if ok {
+		delete(s.udpRelays, svcID)
+	}
+	s.udpMu.Unlock()
+
+	if ok {
+		relay.Close()
+		s.Logger.WithField("service_id", svcID).Info("UDP relay removed")
+	}
+}
+
+func (s *Server) protoToMapping(ctx context.Context, mapping *proto.ProxyMapping) proxy.Mapping {
 	paths := make(map[string]*url.URL)
 	for _, pathMapping := range mapping.GetPath() {
 		targetURL, err := url.Parse(pathMapping.GetTarget())
 		if err != nil {
-			// TODO: Should we warn management about this so it can be bubbled up to a user to reconfigure?
 			s.Logger.WithFields(log.Fields{
 				"service_id": mapping.GetId(),
 				"account_id": mapping.GetAccountId(),
@@ -728,6 +1278,7 @@ func (s *Server) protoToMapping(mapping *proto.ProxyMapping) proxy.Mapping {
 				"path":       pathMapping.GetPath(),
 				"target":     pathMapping.GetTarget(),
 			}).WithError(err).Error("failed to parse target URL for path, skipping")
+			s.notifyError(ctx, mapping, fmt.Errorf("invalid target URL %q for path %q: %w", pathMapping.GetTarget(), pathMapping.GetPath(), err))
 			continue
 		}
 		paths[pathMapping.GetPath()] = targetURL

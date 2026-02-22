@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -38,27 +39,34 @@ const (
 	StatusCertificatePending ProxyStatus = "certificate_pending"
 	StatusCertificateFailed  ProxyStatus = "certificate_failed"
 	StatusError              ProxyStatus = "error"
+)
 
-	TargetTypePeer   = "peer"
-	TargetTypeHost   = "host"
-	TargetTypeDomain = "domain"
-	TargetTypeSubnet = "subnet"
+// TargetType identifies the kind of backend target.
+type TargetType string
 
+const (
+	TargetTypePeer   TargetType = "peer"
+	TargetTypeHost   TargetType = "host"
+	TargetTypeDomain TargetType = "domain"
+	TargetTypeSubnet TargetType = "subnet"
+)
+
+const (
 	SourcePermanent = "permanent"
 	SourceEphemeral = "ephemeral"
 )
 
 type Target struct {
-	ID         uint    `gorm:"primaryKey" json:"-"`
-	AccountID  string  `gorm:"index:idx_target_account;not null" json:"-"`
-	ServiceID  string  `gorm:"index:idx_service_targets;not null" json:"-"`
-	Path       *string `json:"path,omitempty"`
-	Host       string  `json:"host"` // the Host field is only used for subnet targets, otherwise ignored
-	Port       int     `gorm:"index:idx_target_port" json:"port"`
-	Protocol   string  `gorm:"index:idx_target_protocol" json:"protocol"`
-	TargetId   string  `gorm:"index:idx_target_id" json:"target_id"`
-	TargetType string  `gorm:"index:idx_target_type" json:"target_type"`
-	Enabled    bool    `gorm:"index:idx_target_enabled" json:"enabled"`
+	ID         uint       `gorm:"primaryKey" json:"-"`
+	AccountID  string     `gorm:"index:idx_target_account;not null" json:"-"`
+	ServiceID  string     `gorm:"index:idx_service_targets;not null" json:"-"`
+	Path       *string    `json:"path,omitempty"`
+	Host       string     `json:"host"` // the Host field is only used for subnet targets, otherwise ignored
+	Port       int        `gorm:"index:idx_target_port" json:"port"`
+	Protocol   string     `gorm:"index:idx_target_protocol" json:"protocol"`
+	TargetId   string     `gorm:"index:idx_target_id" json:"target_id"`
+	TargetType TargetType `gorm:"index:idx_target_type" json:"target_type"`
+	Enabled    bool       `gorm:"index:idx_target_enabled" json:"enabled"`
 }
 
 type PasswordAuthConfig struct {
@@ -141,6 +149,15 @@ type Service struct {
 	SessionPublicKey  string      `gorm:"column:session_public_key"`
 	Source            string      `gorm:"default:'permanent'"`
 	SourcePeer        string
+
+	// TLS passthrough endpoint (active when TLSTargetID is non-empty)
+	TLSTargetID        string
+	TLSTargetType      TargetType
+	TLSTargetPort      uint16
+	TLSTargetHost      netip.Addr      `gorm:"serializer:json"`
+	TLSResolvedAddress string `gorm:"-"`
+	TLSListenPort      uint16
+	TLSProxyProtocol   bool
 }
 
 func NewService(accountID, name, domain, proxyCluster string, targets []*Target, enabled bool) *Service {
@@ -236,6 +253,23 @@ func (s *Service) ToAPIResponse() *api.Service {
 		resp.ProxyCluster = &s.ProxyCluster
 	}
 
+	if s.TLSTargetID != "" {
+		tlsEp := &api.TLSEndpoint{
+			TargetId:      s.TLSTargetID,
+			TargetType:    api.TLSEndpointTargetType(s.TLSTargetType),
+			TargetPort:    int(s.TLSTargetPort),
+			ListenPort:    int(s.TLSListenPort),
+			ProxyProtocol: &s.TLSProxyProtocol,
+		}
+		if s.TLSResolvedAddress != "" {
+			tlsEp.TargetAddress = &s.TLSResolvedAddress
+		}
+		if s.TLSTargetHost.IsValid() {
+			host := s.TLSTargetHost.String()
+			tlsEp.TargetHost = &host
+		}
+		resp.Tls = tlsEp
+	}
 	return resp
 }
 
@@ -285,7 +319,7 @@ func (s *Service) ToProtoMapping(operation Operation, authToken string, oidcConf
 		auth.Oidc = true
 	}
 
-	return &proto.ProxyMapping{
+	mapping := &proto.ProxyMapping{
 		Type:             operationToProtoType(operation),
 		Id:               s.ID,
 		Domain:           s.Domain,
@@ -296,6 +330,15 @@ func (s *Service) ToProtoMapping(operation Operation, authToken string, oidcConf
 		PassHostHeader:   s.PassHostHeader,
 		RewriteRedirects: s.RewriteRedirects,
 	}
+
+	if s.TLSTargetID != "" {
+		mapping.Tls = &proto.TLSEndpoint{
+			TargetAddress: s.TLSResolvedAddress,
+			ProxyProtocol: s.TLSProxyProtocol,
+			ListenPort:    int32(s.TLSListenPort), //nolint:gosec
+		}
+	}
+	return mapping
 }
 
 func operationToProtoType(op Operation) proto.ProxyMappingUpdateType {
@@ -318,10 +361,40 @@ func isDefaultPort(scheme string, port int) bool {
 	return (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
 }
 
-func (s *Service) FromAPIRequest(req *api.ServiceRequest, accountID string) {
+func (s *Service) FromAPIRequest(req *api.ServiceRequest, accountID string) error {
 	s.Name = req.Name
 	s.Domain = req.Domain
 	s.AccountID = accountID
+
+	if req.Tls != nil {
+		s.TLSTargetID = req.Tls.TargetId
+		s.TLSTargetType = TargetType(req.Tls.TargetType)
+		if req.Tls.TargetPort < 0 || req.Tls.TargetPort > 65535 {
+			return fmt.Errorf("TLS target_port %d out of range 0–65535", req.Tls.TargetPort)
+		}
+		s.TLSTargetPort = uint16(req.Tls.TargetPort)
+		if req.Tls.ListenPort < 0 || req.Tls.ListenPort > 65535 {
+			return fmt.Errorf("TLS listen_port %d out of range 0–65535", req.Tls.ListenPort)
+		}
+		s.TLSListenPort = uint16(req.Tls.ListenPort)
+		if req.Tls.TargetHost != nil {
+			addr, err := netip.ParseAddr(*req.Tls.TargetHost)
+			if err != nil {
+				return fmt.Errorf("parse TLS target_host %q: %w", *req.Tls.TargetHost, err)
+			}
+			s.TLSTargetHost = addr
+		}
+		if req.Tls.ProxyProtocol != nil {
+			s.TLSProxyProtocol = *req.Tls.ProxyProtocol
+		}
+	} else {
+		s.TLSTargetID = ""
+		s.TLSTargetType = ""
+		s.TLSTargetPort = 0
+		s.TLSTargetHost = netip.Addr{}
+		s.TLSListenPort = 0
+		s.TLSProxyProtocol = false
+	}
 
 	targets := make([]*Target, 0, len(req.Targets))
 	for _, apiTarget := range req.Targets {
@@ -331,7 +404,7 @@ func (s *Service) FromAPIRequest(req *api.ServiceRequest, accountID string) {
 			Port:       apiTarget.Port,
 			Protocol:   string(apiTarget.Protocol),
 			TargetId:   apiTarget.TargetId,
-			TargetType: string(apiTarget.TargetType),
+			TargetType: TargetType(apiTarget.TargetType),
 			Enabled:    apiTarget.Enabled,
 		}
 		if apiTarget.Host != nil {
@@ -374,6 +447,7 @@ func (s *Service) FromAPIRequest(req *api.ServiceRequest, accountID string) {
 		}
 		s.Auth.BearerAuth = bearerAuth
 	}
+	return nil
 }
 
 func (s *Service) Validate() error {
@@ -388,10 +462,32 @@ func (s *Service) Validate() error {
 		return errors.New("service domain is required")
 	}
 
-	if len(s.Targets) == 0 {
-		return errors.New("at least one target is required")
+	hasHTTP := len(s.Targets) > 0
+	hasTLS := s.TLSTargetID != ""
+
+	if !hasHTTP && !hasTLS {
+		return errors.New("at least one endpoint type must be configured")
+	}
+	if hasHTTP && hasTLS {
+		return errors.New("service must have either HTTP targets or TLS passthrough, not both")
 	}
 
+	if hasHTTP {
+		if err := s.validateHTTPTargets(); err != nil {
+			return err
+		}
+	}
+
+	if hasTLS {
+		if err := s.validateTLSEndpoint(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (s *Service) validateHTTPTargets() error {
 	for i, target := range s.Targets {
 		switch target.TargetType {
 		case TargetTypePeer, TargetTypeHost, TargetTypeDomain:
@@ -411,8 +507,42 @@ func (s *Service) Validate() error {
 	return nil
 }
 
+func (s *Service) validateTLSEndpoint() error {
+	if s.TLSListenPort == 0 {
+		return errors.New("listen_port is required for TLS endpoint")
+	}
+	if s.TLSTargetPort == 0 {
+		return errors.New("target_port is required for TLS endpoint")
+	}
+	switch s.TLSTargetType {
+	case TargetTypePeer, TargetTypeHost:
+		// valid
+	case TargetTypeSubnet:
+		if !s.TLSTargetHost.IsValid() {
+			return errors.New("target_host is required for subnet target type")
+		}
+	default:
+		return fmt.Errorf("invalid TLS target_type %q", s.TLSTargetType)
+	}
+	return nil
+}
+
 func (s *Service) EventMeta() map[string]any {
-	return map[string]any{"name": s.Name, "domain": s.Domain, "proxy_cluster": s.ProxyCluster, "source": s.Source, "auth": s.isAuthEnabled()}
+	meta := map[string]any{
+		"name":          s.Name,
+		"domain":        s.Domain,
+		"proxy_cluster": s.ProxyCluster,
+		"source":        s.Source,
+		"auth":          s.isAuthEnabled(),
+	}
+
+	if s.TLSTargetID != "" {
+		meta["endpoint_types"] = "tls"
+	} else if len(s.Targets) > 0 {
+		meta["endpoint_types"] = "http"
+	}
+
+	return meta
 }
 
 func (s *Service) isAuthEnabled() bool {
@@ -427,21 +557,28 @@ func (s *Service) Copy() *Service {
 	}
 
 	return &Service{
-		ID:                s.ID,
-		AccountID:         s.AccountID,
-		Name:              s.Name,
-		Domain:            s.Domain,
-		ProxyCluster:      s.ProxyCluster,
-		Targets:           targets,
-		Enabled:           s.Enabled,
-		PassHostHeader:    s.PassHostHeader,
-		RewriteRedirects:  s.RewriteRedirects,
-		Auth:              s.Auth,
-		Meta:              s.Meta,
-		SessionPrivateKey: s.SessionPrivateKey,
-		SessionPublicKey:  s.SessionPublicKey,
-		Source:            s.Source,
-		SourcePeer:        s.SourcePeer,
+		ID:                 s.ID,
+		AccountID:          s.AccountID,
+		Name:               s.Name,
+		Domain:             s.Domain,
+		ProxyCluster:       s.ProxyCluster,
+		Targets:            targets,
+		Enabled:            s.Enabled,
+		PassHostHeader:     s.PassHostHeader,
+		RewriteRedirects:   s.RewriteRedirects,
+		Auth:               s.Auth,
+		Meta:               s.Meta,
+		SessionPrivateKey:  s.SessionPrivateKey,
+		SessionPublicKey:   s.SessionPublicKey,
+		Source:             s.Source,
+		SourcePeer:         s.SourcePeer,
+		TLSTargetID:        s.TLSTargetID,
+		TLSTargetType:      s.TLSTargetType,
+		TLSTargetPort:      s.TLSTargetPort,
+		TLSTargetHost:      s.TLSTargetHost,
+		TLSResolvedAddress: s.TLSResolvedAddress,
+		TLSListenPort:      s.TLSListenPort,
+		TLSProxyProtocol:   s.TLSProxyProtocol,
 	}
 }
 
@@ -486,12 +623,14 @@ var validNamePrefix = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 // ExposeServiceRequest contains the parameters for creating a peer-initiated expose service.
 type ExposeServiceRequest struct {
 	NamePrefix string
-	Port       int
+	Port       uint16
 	Protocol   string
 	Domain     string
 	Pin        string
 	Password   string
 	UserGroups []string
+	Cluster    string
+	ListenPort uint16
 }
 
 // Validate checks all fields of the expose request.
@@ -500,12 +639,14 @@ func (r *ExposeServiceRequest) Validate() error {
 		return errors.New("request cannot be nil")
 	}
 
-	if r.Port < 1 || r.Port > 65535 {
+	if r.Port == 0 {
 		return fmt.Errorf("port must be between 1 and 65535, got %d", r.Port)
 	}
 
-	if r.Protocol != "http" && r.Protocol != "https" {
-		return fmt.Errorf("unsupported protocol %q: must be http or https", r.Protocol)
+	switch r.Protocol {
+	case "http", "https", "tcp", "udp", "tls":
+	default:
+		return fmt.Errorf("unsupported protocol %q: must be http, https, tcp, udp, or tls", r.Protocol)
 	}
 
 	if r.Pin != "" && !pinRegexp.MatchString(r.Pin) {
@@ -531,20 +672,36 @@ func (r *ExposeServiceRequest) ToService(accountID, peerID, serviceName string) 
 		AccountID: accountID,
 		Name:      serviceName,
 		Enabled:   true,
-		Targets: []*Target{
+	}
+
+	if r.Domain != "" {
+		service.Domain = serviceName + "." + r.Domain
+	}
+
+	if r.Cluster != "" {
+		service.ProxyCluster = r.Cluster
+	}
+
+	switch r.Protocol {
+	case "tls":
+		service.TLSTargetID = peerID
+		service.TLSTargetType = TargetTypePeer
+		service.TLSTargetPort = r.Port
+		service.TLSListenPort = r.Port
+		if r.ListenPort > 0 {
+			service.TLSListenPort = r.ListenPort
+		}
+	default:
+		service.Targets = []*Target{
 			{
 				AccountID:  accountID,
-				Port:       r.Port,
+				Port:       int(r.Port),
 				Protocol:   r.Protocol,
 				TargetId:   peerID,
 				TargetType: TargetTypePeer,
 				Enabled:    true,
 			},
-		},
-	}
-
-	if r.Domain != "" {
-		service.Domain = serviceName + "." + r.Domain
+		}
 	}
 
 	if r.Pin != "" {
@@ -569,6 +726,13 @@ func (r *ExposeServiceRequest) ToService(accountID, peerID, serviceName string) 
 	}
 
 	return service
+}
+
+// IsL4Protocol returns true if the protocol is a pure L4 protocol (TCP or UDP)
+// that should create a port mapping instead of a service.
+// TLS is not included here because it creates a Service with TLS-specific fields.
+func (r *ExposeServiceRequest) IsL4Protocol() bool {
+	return r.Protocol == "tcp" || r.Protocol == "udp"
 }
 
 // ExposeServiceResponse contains the result of a successful peer expose creation.

@@ -16,12 +16,13 @@ const (
 )
 
 type trackedExpose struct {
-	mu          sync.Mutex
-	domain      string
-	accountID   string
-	peerID      string
-	lastRenewed time.Time
-	expiring    bool
+	mu            sync.Mutex
+	domain        string
+	accountID     string
+	peerID        string
+	lastRenewed   time.Time
+	expiring      bool
+	isPortMapping bool
 }
 
 type exposeTracker struct {
@@ -38,16 +39,17 @@ func exposeKey(peerID, domain string) string {
 // active expose session under the same lock. Returns (true, false) if the expose
 // was already tracked (duplicate), (false, true) if tracking succeeded, and
 // (false, false) if the peer has reached the limit.
-func (t *exposeTracker) TrackExposeIfAllowed(peerID, domain, accountID string) (alreadyTracked, ok bool) {
+func (t *exposeTracker) TrackExposeIfAllowed(peerID, domain, accountID string, isPortMapping bool) (alreadyTracked, ok bool) {
 	t.exposeCreateMu.Lock()
 	defer t.exposeCreateMu.Unlock()
 
 	key := exposeKey(peerID, domain)
 	_, loaded := t.activeExposes.LoadOrStore(key, &trackedExpose{
-		domain:      domain,
-		accountID:   accountID,
-		peerID:      peerID,
-		lastRenewed: time.Now(),
+		domain:        domain,
+		accountID:     accountID,
+		peerID:        peerID,
+		lastRenewed:   time.Now(),
+		isPortMapping: isPortMapping,
 	})
 	if loaded {
 		return true, false
@@ -81,6 +83,18 @@ func (t *exposeTracker) CountPeerExposes(peerID string) int {
 // MaxExposesPerPeer returns the maximum number of concurrent exposes allowed per peer.
 func (t *exposeTracker) MaxExposesPerPeer() int {
 	return maxExposesPerPeer
+}
+
+// IsPortMapping returns true if the tracked expose is for a port mapping (TCP/UDP).
+func (t *exposeTracker) IsPortMapping(peerID, key string) bool {
+	val, ok := t.activeExposes.Load(exposeKey(peerID, key))
+	if !ok {
+		return false
+	}
+	expose := val.(*trackedExpose)
+	expose.mu.Lock()
+	defer expose.mu.Unlock()
+	return expose.isPortMapping
 }
 
 // RenewTrackedExpose updates the in-memory lastRenewed timestamp for a tracked expose.
@@ -137,15 +151,24 @@ func (t *exposeTracker) reapExpiredExposes() {
 		if expired {
 			expose.expiring = true
 		}
+		isPortMapping := expose.isPortMapping
+		peerID := expose.peerID
+		accountID := expose.accountID
+		domain := expose.domain
 		expose.mu.Unlock()
 
 		if !expired {
 			return true
 		}
 
-		log.Infof("reaping expired expose session for peer %s, domain %s", expose.peerID, expose.domain)
+		log.Infof("reaping expired expose session for peer %s, key %s", peerID, domain)
 
-		err := t.manager.deleteServiceFromPeer(context.Background(), expose.accountID, expose.peerID, expose.domain, true)
+		var err error
+		if isPortMapping {
+			err = t.manager.deletePortMappingFromPeer(context.Background(), accountID, domain)
+		} else {
+			err = t.manager.deleteServiceFromPeer(context.Background(), accountID, peerID, domain, true)
+		}
 
 		s, _ := status.FromError(err)
 
@@ -153,9 +176,10 @@ func (t *exposeTracker) reapExpiredExposes() {
 		case err == nil:
 			t.activeExposes.Delete(key)
 		case s.ErrorType == status.NotFound:
-			log.Debugf("service %s was already deleted", expose.domain)
+			log.Debugf("expose %s was already deleted", domain)
+			t.activeExposes.Delete(key)
 		default:
-			log.Errorf("failed to delete expired peer-exposed service for domain %s: %v", expose.domain, err)
+			log.Errorf("delete expired expose %s: %v", domain, err)
 		}
 
 		return true

@@ -19,6 +19,7 @@ import (
 	"github.com/netbirdio/netbird/client/ssh/auth"
 	nbdns "github.com/netbirdio/netbird/dns"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy"
+	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/portmapping"
 	"github.com/netbirdio/netbird/management/internals/modules/zones"
 	"github.com/netbirdio/netbird/management/internals/modules/zones/records"
 	resourceTypes "github.com/netbirdio/netbird/management/server/networks/resources/types"
@@ -101,6 +102,7 @@ type Account struct {
 	DNSSettings            DNSSettings                       `gorm:"embedded;embeddedPrefix:dns_settings_"`
 	PostureChecks          []*posture.Checks                 `gorm:"foreignKey:AccountID;references:id"`
 	Services               []*reverseproxy.Service           `gorm:"foreignKey:AccountID;references:id"`
+	PortMappings           []*portmapping.PortMapping        `gorm:"foreignKey:AccountID;references:id"`
 	// Settings is a dictionary of Account settings
 	Settings         *Settings                        `gorm:"embedded;embeddedPrefix:settings_"`
 	Networks         []*networkTypes.Network          `gorm:"foreignKey:AccountID;references:id"`
@@ -1797,7 +1799,7 @@ func (a *Account) GetProxyPeers() map[string][]*nbpeer.Peer {
 }
 
 func (a *Account) InjectProxyPolicies(ctx context.Context) {
-	if len(a.Services) == 0 {
+	if len(a.Services) == 0 && len(a.PortMappings) == 0 {
 		return
 	}
 
@@ -1812,15 +1814,26 @@ func (a *Account) InjectProxyPolicies(ctx context.Context) {
 		}
 		a.injectServiceProxyPolicies(ctx, service, proxyPeersByCluster)
 	}
+
+	for _, pm := range a.PortMappings {
+		if !pm.Enabled {
+			continue
+		}
+		a.injectPortMappingProxyPolicies(ctx, pm, proxyPeersByCluster)
+	}
 }
 
 func (a *Account) injectServiceProxyPolicies(ctx context.Context, service *reverseproxy.Service, proxyPeersByCluster map[string][]*nbpeer.Peer) {
+	proxyPeers := proxyPeersByCluster[service.ProxyCluster]
+
 	for _, target := range service.Targets {
 		if !target.Enabled {
 			continue
 		}
-		a.injectTargetProxyPolicies(ctx, service, target, proxyPeersByCluster[service.ProxyCluster])
+		a.injectTargetProxyPolicies(ctx, service, target, proxyPeers)
 	}
+
+	a.injectEndpointProxyPolicies(ctx, service, proxyPeers)
 }
 
 func (a *Account) injectTargetProxyPolicies(ctx context.Context, service *reverseproxy.Service, target *reverseproxy.Target, proxyPeers []*nbpeer.Peer) {
@@ -1887,6 +1900,102 @@ func (a *Account) createProxyPolicy(service *reverseproxy.Service, target *rever
 				},
 			},
 		},
+	}
+}
+
+// injectEndpointProxyPolicies creates firewall rules for TLS endpoint targets.
+func (a *Account) injectEndpointProxyPolicies(_ context.Context, service *reverseproxy.Service, proxyPeers []*nbpeer.Peer) {
+	if service.TLSTargetID == "" {
+		return
+	}
+
+	for _, proxyPeer := range proxyPeers {
+		policyID := fmt.Sprintf("proxy-access-%s-%s-tls", service.ID, proxyPeer.ID)
+		a.Policies = append(a.Policies, &Policy{
+			ID:      policyID,
+			Name:    fmt.Sprintf("Proxy Access to %s (tls)", service.Name),
+			Enabled: true,
+			Rules: []*PolicyRule{
+				{
+					ID:       policyID,
+					PolicyID: policyID,
+					Name:     fmt.Sprintf("Allow tls access to %s", service.Name),
+					Enabled:  true,
+					SourceResource: Resource{
+						ID:   proxyPeer.ID,
+						Type: ResourceTypePeer,
+					},
+					DestinationResource: Resource{
+						ID:   service.TLSTargetID,
+						Type: ResourceType(service.TLSTargetType),
+					},
+					Bidirectional: false,
+					Protocol:      PolicyRuleProtocolTCP,
+					Action:        PolicyTrafficActionAccept,
+					PortRanges: []RulePortRange{
+						{
+							Start: service.TLSTargetPort,
+							End:   service.TLSTargetPort,
+						},
+					},
+				},
+			},
+		})
+	}
+}
+
+// injectPortMappingProxyPolicies creates firewall rules for a standalone port mapping.
+func (a *Account) injectPortMappingProxyPolicies(ctx context.Context, pm *portmapping.PortMapping, proxyPeersByCluster map[string][]*nbpeer.Peer) {
+	proxyPeers := proxyPeersByCluster[pm.ProxyCluster]
+
+	if pm.TargetID == "" {
+		log.WithContext(ctx).Warnf("port mapping %s has no target_id", pm.ID)
+		return
+	}
+
+	var protocol PolicyRuleProtocolType
+	switch pm.Protocol {
+	case portmapping.ProtocolTCP:
+		protocol = PolicyRuleProtocolTCP
+	case portmapping.ProtocolUDP:
+		protocol = PolicyRuleProtocolUDP
+	default:
+		log.WithContext(ctx).Warnf("unsupported protocol %q for port mapping %s", pm.Protocol, pm.ID)
+		return
+	}
+
+	for _, proxyPeer := range proxyPeers {
+		policyID := fmt.Sprintf("proxy-access-pm-%s-%s", pm.ID, proxyPeer.ID)
+		a.Policies = append(a.Policies, &Policy{
+			ID:      policyID,
+			Name:    fmt.Sprintf("Port Mapping %s", pm.Name),
+			Enabled: true,
+			Rules: []*PolicyRule{
+				{
+					ID:       policyID,
+					PolicyID: policyID,
+					Name:     fmt.Sprintf("Allow %s access to %s", pm.Protocol, pm.Name),
+					Enabled:  true,
+					SourceResource: Resource{
+						ID:   proxyPeer.ID,
+						Type: ResourceTypePeer,
+					},
+					DestinationResource: Resource{
+						ID:   pm.TargetID,
+						Type: ResourceType(pm.TargetType),
+					},
+					Bidirectional: false,
+					Protocol:      protocol,
+					Action:        PolicyTrafficActionAccept,
+					PortRanges: []RulePortRange{
+						{
+							Start: pm.TargetPort,
+							End:   pm.TargetPort,
+						},
+					},
+				},
+			},
+		})
 	}
 }
 

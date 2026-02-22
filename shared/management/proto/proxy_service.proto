@@ -26,12 +26,20 @@ service ProxyService {
   rpc ValidateSession(ValidateSessionRequest) returns (ValidateSessionResponse);
 }
 
+// ProxyCapabilities describes what a proxy can handle.
+message ProxyCapabilities {
+  // Whether the proxy can bind arbitrary ports (UDP relay, future TCP passthrough).
+  // Shared cloud proxies behind load balancers set this to false.
+  bool supports_custom_ports = 1;
+}
+
 // GetMappingUpdateRequest is sent to initialise a mapping stream.
 message GetMappingUpdateRequest {
   string proxy_id = 1;
   string version = 2;
   google.protobuf.Timestamp started_at = 3;
   string address = 4;
+  ProxyCapabilities capabilities = 5;
 }
 
 // GetMappingUpdateResponse contains zero or more ProxyMappings.
@@ -42,12 +50,19 @@ message GetMappingUpdateResponse {
   // initial_sync_complete is set on the last message of the initial snapshot.
   // The proxy uses this to signal that startup is complete.
   bool initial_sync_complete = 2;
+  repeated PortMappingUpdate port_mapping = 3;
 }
 
 enum ProxyMappingUpdateType {
   UPDATE_TYPE_CREATED = 0;
   UPDATE_TYPE_MODIFIED = 1;
   UPDATE_TYPE_REMOVED = 2;
+}
+
+message TLSEndpoint {
+  string target_address = 1;
+  bool proxy_protocol = 2;
+  int32 listen_port = 3;
 }
 
 message PathMapping {
@@ -77,6 +92,7 @@ message ProxyMapping {
   // When true, Location headers in backend responses are rewritten to replace
   // the backend address with the public-facing domain.
   bool rewrite_redirects = 9;
+  TLSEndpoint tls = 10;
 }
 
 // SendAccessLogRequest consists of one or more AccessLogs from a Proxy.
@@ -170,6 +186,21 @@ message GetOIDCURLRequest {
 
 message GetOIDCURLResponse {
   string url = 1;
+}
+
+message PortMappingUpdate {
+  ProxyMappingUpdateType type = 1;
+  string id = 2;
+  string account_id = 3;
+  string name = 4;
+  string protocol = 5;     // "tcp" or "udp"
+  int32 listen_port = 6;
+  string target_address = 7;
+  bool proxy_protocol = 8;
+  string auth_token = 9;
+  string target_id = 10;
+  string target_type = 11;   // "peer", "host", or "subnet"
+  int32 target_port = 12;
 }
 
 message ValidateSessionRequest {

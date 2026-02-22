@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/netbirdio/netbird/proxy/internal/types"
-	"github.com/netbirdio/netbird/shared/management/domain"
 )
 
 // Simple benchmark for comparison with AddPeer contention.
@@ -29,8 +28,8 @@ func BenchmarkHasClient(b *testing.B) {
 			target = id
 		}
 		nb.clients[id] = &clientEntry{
-			domains: map[domain.Domain]domainInfo{
-				domain.Domain(rand.Text()): {
+			services: map[ServiceKey]serviceInfo{
+				ServiceKey(rand.Text()): {
 					serviceID: rand.Text(),
 				},
 			},
@@ -70,8 +69,8 @@ func BenchmarkHasClientDuringAddPeer(b *testing.B) {
 			target = id
 		}
 		nb.clients[id] = &clientEntry{
-			domains: map[domain.Domain]domainInfo{
-				domain.Domain(rand.Text()): {
+			services: map[ServiceKey]serviceInfo{
+				ServiceKey(rand.Text()): {
 					serviceID: rand.Text(),
 				},
 			},
@@ -87,7 +86,7 @@ func BenchmarkHasClientDuringAddPeer(b *testing.B) {
 			for {
 				if err := nb.AddPeer(b.Context(),
 					types.AccountID(rand.Text()),
-					domain.Domain(rand.Text()),
+					ServiceKey(rand.Text()),
 					rand.Text(),
 					rand.Text()); err != nil {
 					b.Log(err)

@@ -28,6 +28,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
+	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/portmapping"
 	"github.com/netbirdio/netbird/management/internals/modules/zones"
 	"github.com/netbirdio/netbird/management/internals/modules/zones/records"
 	"github.com/netbirdio/netbird/management/server/telemetry"
@@ -260,6 +261,15 @@ type Store interface {
 	GetServiceByDomain(ctx context.Context, accountID, domain string) (*reverseproxy.Service, error)
 	GetServices(ctx context.Context, lockStrength LockingStrength) ([]*reverseproxy.Service, error)
 	GetAccountServices(ctx context.Context, lockStrength LockingStrength, accountID string) ([]*reverseproxy.Service, error)
+	GetServicesByClusterAndPort(ctx context.Context, lockStrength LockingStrength, proxyCluster string, protocol string, listenPort uint16) ([]*reverseproxy.Service, error)
+
+	CreatePortMapping(ctx context.Context, pm *portmapping.PortMapping) error
+	UpdatePortMapping(ctx context.Context, pm *portmapping.PortMapping) error
+	DeletePortMapping(ctx context.Context, accountID, portMappingID string) error
+	GetPortMappingByID(ctx context.Context, lockStrength LockingStrength, accountID, portMappingID string) (*portmapping.PortMapping, error)
+	GetAccountPortMappings(ctx context.Context, lockStrength LockingStrength, accountID string) ([]*portmapping.PortMapping, error)
+	GetAllPortMappings(ctx context.Context, lockStrength LockingStrength) ([]*portmapping.PortMapping, error)
+	GetPortMappingsByClusterAndPort(ctx context.Context, lockStrength LockingStrength, proxyCluster string, protocol portmapping.Protocol, listenPort uint16) ([]*portmapping.PortMapping, error)
 
 	GetCustomDomain(ctx context.Context, accountID string, domainID string) (*domain.Domain, error)
 	ListFreeDomains(ctx context.Context, accountID string) ([]string, error)

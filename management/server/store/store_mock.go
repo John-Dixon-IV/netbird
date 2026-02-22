@@ -15,6 +15,7 @@ import (
 	reverseproxy "github.com/netbirdio/netbird/management/internals/modules/reverseproxy"
 	accesslogs "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	domain "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
+	portmapping "github.com/netbirdio/netbird/management/internals/modules/reverseproxy/portmapping"
 	zones "github.com/netbirdio/netbird/management/internals/modules/zones"
 	records "github.com/netbirdio/netbird/management/internals/modules/zones/records"
 	types "github.com/netbirdio/netbird/management/server/networks/resources/types"
@@ -1122,6 +1123,109 @@ func (m *MockStore) GetServicesByAccountID(ctx context.Context, lockStrength Loc
 func (mr *MockStoreMockRecorder) GetServicesByAccountID(ctx, lockStrength, accountID interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetServicesByAccountID", reflect.TypeOf((*MockStore)(nil).GetServicesByAccountID), ctx, lockStrength, accountID)
+}
+
+// GetServicesByClusterAndPort mocks base method.
+func (m *MockStore) GetServicesByClusterAndPort(ctx context.Context, lockStrength LockingStrength, proxyCluster string, protocol string, listenPort uint16) ([]*reverseproxy.Service, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetServicesByClusterAndPort", ctx, lockStrength, proxyCluster, protocol, listenPort)
+	ret0, _ := ret[0].([]*reverseproxy.Service)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetServicesByClusterAndPort indicates an expected call of GetServicesByClusterAndPort.
+func (mr *MockStoreMockRecorder) GetServicesByClusterAndPort(ctx, lockStrength, proxyCluster, protocol, listenPort interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetServicesByClusterAndPort", reflect.TypeOf((*MockStore)(nil).GetServicesByClusterAndPort), ctx, lockStrength, proxyCluster, protocol, listenPort)
+}
+
+func (m *MockStore) CreatePortMapping(ctx context.Context, pm *portmapping.PortMapping) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreatePortMapping", ctx, pm)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+func (mr *MockStoreMockRecorder) CreatePortMapping(ctx, pm interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreatePortMapping", reflect.TypeOf((*MockStore)(nil).CreatePortMapping), ctx, pm)
+}
+
+func (m *MockStore) UpdatePortMapping(ctx context.Context, pm *portmapping.PortMapping) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdatePortMapping", ctx, pm)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+func (mr *MockStoreMockRecorder) UpdatePortMapping(ctx, pm interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdatePortMapping", reflect.TypeOf((*MockStore)(nil).UpdatePortMapping), ctx, pm)
+}
+
+func (m *MockStore) DeletePortMapping(ctx context.Context, accountID, portMappingID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeletePortMapping", ctx, accountID, portMappingID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+func (mr *MockStoreMockRecorder) DeletePortMapping(ctx, accountID, portMappingID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeletePortMapping", reflect.TypeOf((*MockStore)(nil).DeletePortMapping), ctx, accountID, portMappingID)
+}
+
+func (m *MockStore) GetPortMappingByID(ctx context.Context, lockStrength LockingStrength, accountID, portMappingID string) (*portmapping.PortMapping, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPortMappingByID", ctx, lockStrength, accountID, portMappingID)
+	ret0, _ := ret[0].(*portmapping.PortMapping)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+func (mr *MockStoreMockRecorder) GetPortMappingByID(ctx, lockStrength, accountID, portMappingID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPortMappingByID", reflect.TypeOf((*MockStore)(nil).GetPortMappingByID), ctx, lockStrength, accountID, portMappingID)
+}
+
+func (m *MockStore) GetAccountPortMappings(ctx context.Context, lockStrength LockingStrength, accountID string) ([]*portmapping.PortMapping, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAccountPortMappings", ctx, lockStrength, accountID)
+	ret0, _ := ret[0].([]*portmapping.PortMapping)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+func (mr *MockStoreMockRecorder) GetAccountPortMappings(ctx, lockStrength, accountID interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAccountPortMappings", reflect.TypeOf((*MockStore)(nil).GetAccountPortMappings), ctx, lockStrength, accountID)
+}
+
+func (m *MockStore) GetAllPortMappings(ctx context.Context, lockStrength LockingStrength) ([]*portmapping.PortMapping, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetAllPortMappings", ctx, lockStrength)
+	ret0, _ := ret[0].([]*portmapping.PortMapping)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+func (mr *MockStoreMockRecorder) GetAllPortMappings(ctx, lockStrength interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetAllPortMappings", reflect.TypeOf((*MockStore)(nil).GetAllPortMappings), ctx, lockStrength)
+}
+
+func (m *MockStore) GetPortMappingsByClusterAndPort(ctx context.Context, lockStrength LockingStrength, proxyCluster string, protocol portmapping.Protocol, listenPort uint16) ([]*portmapping.PortMapping, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPortMappingsByClusterAndPort", ctx, lockStrength, proxyCluster, protocol, listenPort)
+	ret0, _ := ret[0].([]*portmapping.PortMapping)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+func (mr *MockStoreMockRecorder) GetPortMappingsByClusterAndPort(ctx, lockStrength, proxyCluster, protocol, listenPort interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPortMappingsByClusterAndPort", reflect.TypeOf((*MockStore)(nil).GetPortMappingsByClusterAndPort), ctx, lockStrength, proxyCluster, protocol, listenPort)
 }
 
 // GetAccountSettings mocks base method.

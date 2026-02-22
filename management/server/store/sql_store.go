@@ -31,6 +31,7 @@ import (
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/accesslogs"
 	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/domain"
+	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/portmapping"
 	"github.com/netbirdio/netbird/management/internals/modules/zones"
 	"github.com/netbirdio/netbird/management/internals/modules/zones/records"
 	resourceTypes "github.com/netbirdio/netbird/management/server/networks/resources/types"
@@ -132,7 +133,7 @@ func NewSqlStore(ctx context.Context, db *gorm.DB, storeEngine types.Engine, met
 		&installation{}, &types.ExtraSettings{}, &posture.Checks{}, &nbpeer.NetworkAddress{},
 		&networkTypes.Network{}, &routerTypes.NetworkRouter{}, &resourceTypes.NetworkResource{}, &types.AccountOnboarding{},
 		&types.Job{}, &zones.Zone{}, &records.Record{}, &types.UserInviteRecord{}, &reverseproxy.Service{}, &reverseproxy.Target{}, &domain.Domain{},
-		&accesslogs.AccessLogEntry{},
+		&accesslogs.AccessLogEntry{}, &portmapping.PortMapping{},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("auto migratePreAuto: %w", err)
@@ -1113,6 +1114,7 @@ func (s *SqlStore) getAccountGorm(ctx context.Context, accountID string) (*types
 		Preload("NetworkResources").
 		Preload("Onboarding").
 		Preload("Services.Targets").
+		Preload("PortMappings").
 		Take(&account, idQueryCondition, accountID)
 	if result.Error != nil {
 		log.WithContext(ctx).Errorf("error when getting account %s from the store: %s", accountID, result.Error)
@@ -5002,6 +5004,119 @@ func (s *SqlStore) GetAccountServices(ctx context.Context, lockStrength LockingS
 	}
 
 	return serviceList, nil
+}
+
+// GetServicesByClusterAndPort returns services matching the given proxy cluster and TLS listen port.
+func (s *SqlStore) GetServicesByClusterAndPort(ctx context.Context, lockStrength LockingStrength, proxyCluster string, protocol string, listenPort uint16) ([]*reverseproxy.Service, error) {
+	if protocol != "tls" {
+		return nil, fmt.Errorf("unsupported protocol %q for service port conflict check", protocol)
+	}
+
+	tx := s.db.WithContext(ctx)
+	if lockStrength != LockingStrengthNone {
+		tx = tx.Clauses(clause.Locking{Strength: string(lockStrength)})
+	}
+
+	var services []*reverseproxy.Service
+	result := tx.Where("proxy_cluster = ? AND tls_listen_port = ?", proxyCluster, listenPort).Find(&services)
+	if result.Error != nil {
+		return nil, status.Errorf(status.Internal, "query services by cluster and port")
+	}
+
+	return services, nil
+}
+
+func (s *SqlStore) CreatePortMapping(ctx context.Context, pm *portmapping.PortMapping) error {
+	result := s.db.Create(pm.Copy())
+	if result.Error != nil {
+		log.WithContext(ctx).Errorf("failed to create port mapping: %v", result.Error)
+		return status.Errorf(status.Internal, "create port mapping")
+	}
+	return nil
+}
+
+func (s *SqlStore) UpdatePortMapping(ctx context.Context, pm *portmapping.PortMapping) error {
+	result := s.db.Save(pm.Copy())
+	if result.Error != nil {
+		log.WithContext(ctx).Errorf("failed to update port mapping: %v", result.Error)
+		return status.Errorf(status.Internal, "update port mapping")
+	}
+	return nil
+}
+
+func (s *SqlStore) DeletePortMapping(ctx context.Context, accountID, portMappingID string) error {
+	result := s.db.Delete(&portmapping.PortMapping{}, accountAndIDQueryCondition, accountID, portMappingID)
+	if result.Error != nil {
+		log.WithContext(ctx).Errorf("failed to delete port mapping: %v", result.Error)
+		return status.Errorf(status.Internal, "delete port mapping")
+	}
+	if result.RowsAffected == 0 {
+		return status.Errorf(status.NotFound, "port mapping %s not found", portMappingID)
+	}
+	return nil
+}
+
+func (s *SqlStore) GetPortMappingByID(ctx context.Context, lockStrength LockingStrength, accountID, portMappingID string) (*portmapping.PortMapping, error) {
+	tx := s.db.WithContext(ctx)
+	if lockStrength != LockingStrengthNone {
+		tx = tx.Clauses(clause.Locking{Strength: string(lockStrength)})
+	}
+
+	var pm portmapping.PortMapping
+	result := tx.Take(&pm, accountAndIDQueryCondition, accountID, portMappingID)
+	if result.Error != nil {
+		if errors.Is(result.Error, gorm.ErrRecordNotFound) {
+			return nil, status.Errorf(status.NotFound, "port mapping %s not found", portMappingID)
+		}
+		log.WithContext(ctx).Errorf("failed to get port mapping: %v", result.Error)
+		return nil, status.Errorf(status.Internal, "get port mapping")
+	}
+	return &pm, nil
+}
+
+func (s *SqlStore) GetAccountPortMappings(ctx context.Context, lockStrength LockingStrength, accountID string) ([]*portmapping.PortMapping, error) {
+	tx := s.db.WithContext(ctx)
+	if lockStrength != LockingStrengthNone {
+		tx = tx.Clauses(clause.Locking{Strength: string(lockStrength)})
+	}
+
+	var pms []*portmapping.PortMapping
+	result := tx.Find(&pms, accountIDCondition, accountID)
+	if result.Error != nil {
+		log.WithContext(ctx).Errorf("failed to get account port mappings: %v", result.Error)
+		return nil, status.Errorf(status.Internal, "get account port mappings")
+	}
+	return pms, nil
+}
+
+func (s *SqlStore) GetAllPortMappings(ctx context.Context, lockStrength LockingStrength) ([]*portmapping.PortMapping, error) {
+	tx := s.db.WithContext(ctx)
+	if lockStrength != LockingStrengthNone {
+		tx = tx.Clauses(clause.Locking{Strength: string(lockStrength)})
+	}
+
+	var pms []*portmapping.PortMapping
+	result := tx.Find(&pms)
+	if result.Error != nil {
+		log.WithContext(ctx).Errorf("failed to get all port mappings: %v", result.Error)
+		return nil, status.Errorf(status.Internal, "get all port mappings")
+	}
+	return pms, nil
+}
+
+// GetPortMappingsByClusterAndPort returns port mappings matching the given proxy cluster, protocol, and listen port.
+func (s *SqlStore) GetPortMappingsByClusterAndPort(ctx context.Context, lockStrength LockingStrength, proxyCluster string, protocol portmapping.Protocol, listenPort uint16) ([]*portmapping.PortMapping, error) {
+	tx := s.db.WithContext(ctx)
+	if lockStrength != LockingStrengthNone {
+		tx = tx.Clauses(clause.Locking{Strength: string(lockStrength)})
+	}
+
+	var pms []*portmapping.PortMapping
+	result := tx.Where("proxy_cluster = ? AND protocol = ? AND listen_port = ?", proxyCluster, protocol, listenPort).Find(&pms)
+	if result.Error != nil {
+		return nil, status.Errorf(status.Internal, "query port mappings by cluster and port")
+	}
+	return pms, nil
 }
 
 func (s *SqlStore) GetCustomDomain(ctx context.Context, accountID string, domainID string) (*domain.Domain, error) {

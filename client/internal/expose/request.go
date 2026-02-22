@@ -15,6 +15,8 @@ func NewRequest(req *daemonProto.ExposeServiceRequest) *Request {
 		UserGroups: req.UserGroups,
 		Domain:     req.Domain,
 		NamePrefix: req.NamePrefix,
+		Cluster:    req.Cluster,
+		ListenPort: uint16(req.ListenPort),
 	}
 }
 
@@ -27,6 +29,8 @@ func toClientExposeRequest(req Request) mgm.ExposeRequest {
 		Pin:        req.Pin,
 		Password:   req.Password,
 		UserGroups: req.UserGroups,
+		Cluster:    req.Cluster,
+		ListenPort: req.ListenPort,
 	}
 }
 

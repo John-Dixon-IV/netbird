@@ -2946,7 +2946,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ServiceTarget'
-          description: List of target backends for this service
+          description: List of HTTP target backends for this service
         enabled:
           type: boolean
           description: Whether the service is enabled
@@ -2960,6 +2960,8 @@ components:
           $ref: '#/components/schemas/ServiceAuthConfig'
         meta:
           $ref: '#/components/schemas/ServiceMeta'
+        tls:
+          $ref: '#/components/schemas/TLSEndpoint'
       required:
         - id
         - name
@@ -3008,7 +3010,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ServiceTarget'
-          description: List of target backends for this service
+          description: List of HTTP target backends for this service
         enabled:
           type: boolean
           description: Whether the service is enabled
@@ -3021,12 +3023,49 @@ components:
           description: When true, Location headers in backend responses are rewritten to replace the backend address with the public-facing domain
         auth:
           $ref: '#/components/schemas/ServiceAuthConfig'
+        tls:
+          $ref: '#/components/schemas/TLSEndpoint'
       required:
         - name
         - domain
-        - targets
-        - auth
         - enabled
+    TLSEndpoint:
+      type: object
+      description: TLS passthrough endpoint configuration (SNI-routed)
+      properties:
+        target_id:
+          type: string
+          description: ID of the target peer or resource
+        target_type:
+          type: string
+          description: Target type
+          enum: [ peer, host, subnet ]
+        target_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Backend port on the target device
+        target_host:
+          type: string
+          description: User-specified host IP for subnet targets
+        target_address:
+          type: string
+          readOnly: true
+          description: Resolved backend host:port for TLS passthrough (read-only, computed from target_id)
+        proxy_protocol:
+          type: boolean
+          description: Send PROXY Protocol v2 header to backend
+        listen_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Port to listen on for TLS passthrough
+          example: 8443
+      required:
+        - target_id
+        - target_type
+        - target_port
+        - listen_port
     ServiceTarget:
       type: object
       properties:
@@ -3115,6 +3154,119 @@ components:
           description: Whether link auth is enabled
       required:
         - enabled
+    PortMapping:
+      type: object
+      description: A standalone L4 TCP/UDP port mapping
+      properties:
+        id:
+          type: string
+          description: Port mapping identifier
+        name:
+          type: string
+          description: Human-readable name
+        protocol:
+          type: string
+          description: Transport protocol
+          enum: [ tcp, udp ]
+        listen_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Public listen port
+        target_id:
+          type: string
+          description: ID of the target peer or resource
+        target_type:
+          type: string
+          description: Target type
+          enum: [ peer, host, subnet ]
+        target_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Backend port on the target device
+        target_host:
+          type: string
+          description: User-specified host IP for subnet targets
+        proxy_protocol:
+          type: boolean
+          description: Send PROXY Protocol v2 header (TCP only)
+        proxy_cluster:
+          type: string
+          description: Assigned proxy cluster address
+        enabled:
+          type: boolean
+          description: Whether this port mapping is active
+        meta:
+          type: object
+          properties:
+            created_at:
+              type: string
+              format: date-time
+            status:
+              type: string
+              enum: [ pending, active, tunnel_not_created, error ]
+          required:
+            - created_at
+            - status
+      required:
+        - id
+        - name
+        - protocol
+        - listen_port
+        - target_id
+        - target_type
+        - target_port
+        - enabled
+        - meta
+    PortMappingRequest:
+      type: object
+      description: Create or update a port mapping
+      properties:
+        name:
+          type: string
+          description: Human-readable name
+        protocol:
+          type: string
+          description: Transport protocol
+          enum: [ tcp, udp ]
+        listen_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Public listen port
+        target_id:
+          type: string
+          description: ID of the target peer or resource
+        target_type:
+          type: string
+          description: Target type
+          enum: [ peer, host, subnet ]
+        target_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Backend port on the target device
+        target_host:
+          type: string
+          description: "User-specified host IP for subnet targets (required when target_type is subnet)"
+        proxy_protocol:
+          type: boolean
+          description: Send PROXY Protocol v2 header (TCP only)
+        proxy_cluster:
+          type: string
+          description: Proxy cluster address (required)
+        enabled:
+          type: boolean
+          description: Whether this port mapping is active
+      required:
+        - name
+        - protocol
+        - listen_port
+        - target_id
+        - target_type
+        - target_port
+        - enabled
     ProxyCluster:
       type: object
       description: A proxy cluster represents a group of proxy nodes serving the same address
@@ -3127,9 +3279,14 @@ components:
           type: integer
           description: Number of proxy nodes connected in this cluster
           example: 3
+        supports_custom_ports:
+          type: boolean
+          description: Whether the cluster supports binding arbitrary TCP/UDP ports
+          example: true
       required:
         - address
         - connected_proxies
+        - supports_custom_ports
     ReverseProxyDomainType:
       type: string
       description: Type of Reverse Proxy Domain
@@ -4236,6 +4393,9 @@ components:
       content: { }
     requires_authentication:
       description: Requires authentication
+      content: { }
+    conflict:
+      description: Conflict
       content: { }
   securitySchemes:
     BearerAuth:
@@ -9741,6 +9901,157 @@ paths:
       responses:
         '200':
           description: Service deleted
+        '400':
+          "$ref": "#/components/responses/bad_request"
+        '401':
+          "$ref": "#/components/responses/requires_authentication"
+        '403':
+          "$ref": "#/components/responses/forbidden"
+        '404':
+          "$ref": "#/components/responses/not_found"
+        '500':
+          "$ref": "#/components/responses/internal_error"
+  /api/reverse-proxies/port-mappings:
+    get:
+      summary: List all Port Mappings
+      description: Returns a list of all standalone L4 TCP/UDP port mappings
+      tags: [ Services ]
+      security:
+        - BearerAuth: [ ]
+        - TokenAuth: [ ]
+      responses:
+        '200':
+          description: A JSON Array of port mappings
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PortMapping'
+        '401':
+          "$ref": "#/components/responses/requires_authentication"
+        '403':
+          "$ref": "#/components/responses/forbidden"
+        '500':
+          "$ref": "#/components/responses/internal_error"
+    post:
+      summary: Create a Port Mapping
+      description: Creates a new standalone L4 TCP/UDP port mapping
+      tags: [ Services ]
+      security:
+        - BearerAuth: [ ]
+        - TokenAuth: [ ]
+      requestBody:
+        description: New port mapping request
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortMappingRequest'
+      responses:
+        '200':
+          description: Port mapping created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortMapping'
+        '400':
+          "$ref": "#/components/responses/bad_request"
+        '401':
+          "$ref": "#/components/responses/requires_authentication"
+        '403':
+          "$ref": "#/components/responses/forbidden"
+        '409':
+          "$ref": "#/components/responses/conflict"
+        '500':
+          "$ref": "#/components/responses/internal_error"
+  /api/reverse-proxies/port-mappings/{portMappingId}:
+    get:
+      summary: Retrieve a Port Mapping
+      description: Get information about a specific port mapping
+      tags: [ Services ]
+      security:
+        - BearerAuth: [ ]
+        - TokenAuth: [ ]
+      parameters:
+        - in: path
+          name: portMappingId
+          required: true
+          schema:
+            type: string
+          description: The unique identifier of a port mapping
+      responses:
+        '200':
+          description: A port mapping object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortMapping'
+        '400':
+          "$ref": "#/components/responses/bad_request"
+        '401':
+          "$ref": "#/components/responses/requires_authentication"
+        '403':
+          "$ref": "#/components/responses/forbidden"
+        '404':
+          "$ref": "#/components/responses/not_found"
+        '500':
+          "$ref": "#/components/responses/internal_error"
+    put:
+      summary: Update a Port Mapping
+      description: Update an existing port mapping
+      tags: [ Services ]
+      security:
+        - BearerAuth: [ ]
+        - TokenAuth: [ ]
+      parameters:
+        - in: path
+          name: portMappingId
+          required: true
+          schema:
+            type: string
+          description: The unique identifier of a port mapping
+      requestBody:
+        description: Port mapping update request
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortMappingRequest'
+      responses:
+        '200':
+          description: Port mapping updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortMapping'
+        '400':
+          "$ref": "#/components/responses/bad_request"
+        '401':
+          "$ref": "#/components/responses/requires_authentication"
+        '403':
+          "$ref": "#/components/responses/forbidden"
+        '404':
+          "$ref": "#/components/responses/not_found"
+        '409':
+          "$ref": "#/components/responses/conflict"
+        '500':
+          "$ref": "#/components/responses/internal_error"
+    delete:
+      summary: Delete a Port Mapping
+      description: Delete an existing port mapping
+      tags: [ Services ]
+      security:
+        - BearerAuth: [ ]
+        - TokenAuth: [ ]
+      parameters:
+        - in: path
+          name: portMappingId
+          required: true
+          schema:
+            type: string
+          description: The unique identifier of a port mapping
+      responses:
+        '200':
+          description: Port mapping deleted
         '400':
           "$ref": "#/components/responses/bad_request"
         '401':

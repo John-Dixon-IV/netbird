@@ -41,12 +41,14 @@ func (s *Server) CreateExpose(ctx context.Context, req *proto.EncryptedMessage) 
 
 	created, err := reverseProxyMgr.CreateServiceFromPeer(ctx, accountID, peer.ID, &reverseproxy.ExposeServiceRequest{
 		NamePrefix: exposeReq.NamePrefix,
-		Port:       int(exposeReq.Port),
+		Port:       uint16(exposeReq.Port),
 		Protocol:   exposeProtocolToString(exposeReq.Protocol),
 		Domain:     exposeReq.Domain,
 		Pin:        exposeReq.Pin,
 		Password:   exposeReq.Password,
 		UserGroups: exposeReq.UserGroups,
+		Cluster:    exposeReq.Cluster,
+		ListenPort: uint16(exposeReq.ListenPort),
 	})
 	if err != nil {
 		return nil, mapExposeError(ctx, err)
@@ -186,6 +188,12 @@ func exposeProtocolToString(p proto.ExposeProtocol) string {
 		return "http"
 	case proto.ExposeProtocol_EXPOSE_HTTPS:
 		return "https"
+	case proto.ExposeProtocol_EXPOSE_TCP:
+		return "tcp"
+	case proto.ExposeProtocol_EXPOSE_UDP:
+		return "udp"
+	case proto.ExposeProtocol_EXPOSE_TLS:
+		return "tls"
 	default:
 		return "http"
 	}
