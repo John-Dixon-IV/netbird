@@ -304,11 +304,6 @@ func (s *ProxyServiceServer) snapshotPortMappings(ctx context.Context, conn *pro
 		return nil, nil
 	}
 
-	supportsCustomPorts := conn.capabilities != nil && conn.capabilities.SupportsCustomPorts
-	if !supportsCustomPorts {
-		return nil, nil
-	}
-
 	pms, err := s.portMappingManager.GetGlobalPortMappings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get port mappings from store: %w", err)
@@ -526,10 +521,7 @@ func (s *ProxyServiceServer) SendPortMappingUpdateToCluster(update *proto.PortMa
 		proxyID := key.(string)
 		if connVal, ok := s.connectedProxies.Load(proxyID); ok {
 			conn := connVal.(*proxyConnection)
-			if conn.capabilities == nil || !conn.capabilities.SupportsCustomPorts {
-				return true
-			}
-			msg := s.perProxyPortMappingMessage(update, proxyID)
+			msg := s.perProxyPortMappingMessage(update, conn.proxyID)
 			if msg == nil {
 				return true
 			}
@@ -548,9 +540,6 @@ func (s *ProxyServiceServer) SendPortMappingUpdateToCluster(update *proto.PortMa
 func (s *ProxyServiceServer) sendPortMappingUpdateToAll(update *proto.PortMappingUpdate) {
 	s.connectedProxies.Range(func(key, value interface{}) bool {
 		conn := value.(*proxyConnection)
-		if conn.capabilities == nil || !conn.capabilities.SupportsCustomPorts {
-			return true
-		}
 		msg := s.perProxyPortMappingMessage(update, conn.proxyID)
 		if msg == nil {
 			return true

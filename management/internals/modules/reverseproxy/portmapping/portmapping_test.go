@@ -14,6 +14,8 @@ import (
 	"github.com/netbirdio/netbird/shared/management/proto"
 )
 
+func intPtr(v int) *int { return &v }
+
 func validPortMapping() *PortMapping {
 	return &PortMapping{
 		ID:           "test-id",
@@ -95,8 +97,7 @@ func TestValidate_ListenPortZero(t *testing.T) {
 	pm := validPortMapping()
 	pm.ListenPort = 0
 	err := pm.Validate()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "listen_port must be between 1 and 65535")
+	require.NoError(t, err, "ListenPort 0 is valid (means auto-assign)")
 }
 
 func TestValidate_TargetIDRequired(t *testing.T) {
@@ -146,7 +147,7 @@ func TestFromAPIRequest_BasicMapping(t *testing.T) {
 	req := &api.PortMappingRequest{
 		Name:          "web-forward",
 		Protocol:      "tcp",
-		ListenPort:    443,
+		ListenPort:    intPtr(443),
 		TargetId:      "peer-abc",
 		TargetType:    api.PortMappingTargetTypePeer,
 		TargetPort:    80,
@@ -176,7 +177,7 @@ func TestFromAPIRequest_ValidTargetHost(t *testing.T) {
 	req := &api.PortMappingRequest{
 		Name:       "subnet-fwd",
 		Protocol:   "tcp",
-		ListenPort: 8080,
+		ListenPort: intPtr(8080),
 		TargetId:   "net-1",
 		TargetType: api.PortMappingTargetTypeSubnet,
 		TargetPort: 80,
@@ -195,7 +196,7 @@ func TestFromAPIRequest_InvalidTargetHost(t *testing.T) {
 	req := &api.PortMappingRequest{
 		Name:       "bad-host",
 		Protocol:   "tcp",
-		ListenPort: 8080,
+		ListenPort: intPtr(8080),
 		TargetId:   "net-1",
 		TargetType: api.PortMappingTargetTypeSubnet,
 		TargetPort: 80,
@@ -213,7 +214,7 @@ func TestFromAPIRequest_NilOptionalFields(t *testing.T) {
 	req := &api.PortMappingRequest{
 		Name:       "minimal",
 		Protocol:   "udp",
-		ListenPort: 5000,
+		ListenPort: intPtr(5000),
 		TargetId:   "peer-1",
 		TargetType: api.PortMappingTargetTypePeer,
 		TargetPort: 5000,
@@ -319,16 +320,16 @@ func TestCopy_DeepCopy(t *testing.T) {
 
 func TestToAPIResponse_BasicConversion(t *testing.T) {
 	pm := &PortMapping{
-		ID:           "pm-1",
-		Name:         "api-test",
-		ProxyCluster: "cluster-1",
-		Protocol:     ProtocolTCP,
-		ListenPort:   443,
-		TargetID:     "peer-abc",
-		TargetType:   reverseproxy.TargetTypePeer,
-		TargetPort:   80,
+		ID:            "pm-1",
+		Name:          "api-test",
+		ProxyCluster:  "cluster-1",
+		Protocol:      ProtocolTCP,
+		ListenPort:    443,
+		TargetID:      "peer-abc",
+		TargetType:    reverseproxy.TargetTypePeer,
+		TargetPort:    80,
 		ProxyProtocol: true,
-		Enabled:      true,
+		Enabled:       true,
 		Meta: PortMappingMeta{
 			CreatedAt: time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC),
 			Status:    StatusActive,

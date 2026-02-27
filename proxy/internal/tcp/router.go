@@ -53,7 +53,7 @@ type Route struct {
 // the TLS ClientHello to extract the SNI, and routes the connection
 // to either the HTTP reverse proxy or a direct TCP relay.
 type Router struct {
-	logger       *log.Logger
+	logger *log.Logger
 	// httpCh is immutable after construction — set only in NewRouter, nil in NewPortRouter.
 	httpCh       chan net.Conn
 	httpListener *chanListener

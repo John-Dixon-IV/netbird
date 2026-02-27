@@ -1228,6 +1228,20 @@ func (mr *MockStoreMockRecorder) GetPortMappingsByClusterAndPort(ctx, lockStreng
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPortMappingsByClusterAndPort", reflect.TypeOf((*MockStore)(nil).GetPortMappingsByClusterAndPort), ctx, lockStrength, proxyCluster, protocol, listenPort)
 }
 
+// GetPortMappingsByCluster mocks base method.
+func (m *MockStore) GetPortMappingsByCluster(ctx context.Context, lockStrength LockingStrength, proxyCluster string) ([]*portmapping.PortMapping, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPortMappingsByCluster", ctx, lockStrength, proxyCluster)
+	ret0, _ := ret[0].([]*portmapping.PortMapping)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+func (mr *MockStoreMockRecorder) GetPortMappingsByCluster(ctx, lockStrength, proxyCluster interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPortMappingsByCluster", reflect.TypeOf((*MockStore)(nil).GetPortMappingsByCluster), ctx, lockStrength, proxyCluster)
+}
+
 // GetAccountSettings mocks base method.
 func (m *MockStore) GetAccountSettings(ctx context.Context, lockStrength LockingStrength, accountID string) (*types2.Settings, error) {
 	m.ctrl.T.Helper()

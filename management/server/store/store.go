@@ -270,6 +270,7 @@ type Store interface {
 	GetAccountPortMappings(ctx context.Context, lockStrength LockingStrength, accountID string) ([]*portmapping.PortMapping, error)
 	GetAllPortMappings(ctx context.Context, lockStrength LockingStrength) ([]*portmapping.PortMapping, error)
 	GetPortMappingsByClusterAndPort(ctx context.Context, lockStrength LockingStrength, proxyCluster string, protocol portmapping.Protocol, listenPort uint16) ([]*portmapping.PortMapping, error)
+	GetPortMappingsByCluster(ctx context.Context, lockStrength LockingStrength, proxyCluster string) ([]*portmapping.PortMapping, error)
 
 	GetCustomDomain(ctx context.Context, accountID string, domainID string) (*domain.Domain, error)
 	ListFreeDomains(ctx context.Context, accountID string) ([]string, error)

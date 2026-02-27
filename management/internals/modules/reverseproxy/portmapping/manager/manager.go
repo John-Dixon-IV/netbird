@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 
@@ -19,6 +20,11 @@ import (
 	"github.com/netbirdio/netbird/management/server/store"
 	"github.com/netbirdio/netbird/shared/management/proto"
 	"github.com/netbirdio/netbird/shared/management/status"
+)
+
+const (
+	autoAssignPortMin = 10000
+	autoAssignPortMax = 49151
 )
 
 type managerImpl struct {
@@ -94,9 +100,7 @@ func (m *managerImpl) Create(ctx context.Context, accountID, userID string, pm *
 		return nil, err
 	}
 
-	if err := m.checkClusterCapabilities(ctx, pm); err != nil {
-		return nil, err
-	}
+	m.applyAutoAssignIfNeeded(ctx, pm)
 
 	if err := m.persistNewPortMapping(ctx, pm); err != nil {
 		return nil, err
@@ -116,6 +120,15 @@ func (m *managerImpl) Create(ctx context.Context, accountID, userID string, pm *
 
 func (m *managerImpl) persistNewPortMapping(ctx context.Context, pm *portmapping.PortMapping) error {
 	return m.store.ExecuteInTransaction(ctx, func(transaction store.Store) error {
+		if pm.ListenPort == 0 {
+			port, err := m.assignPort(ctx, transaction, pm.ProxyCluster)
+			if err != nil {
+				return err
+			}
+			pm.ListenPort = port
+			pm.PortAutoAssigned = true
+		}
+
 		if err := m.checkPortConflict(ctx, transaction, pm); err != nil {
 			return err
 		}
@@ -179,15 +192,31 @@ func (m *managerImpl) persistPortMappingUpdate(ctx context.Context, accountID st
 		}
 		info.clusterChanged = existing.ProxyCluster != pm.ProxyCluster
 
+		// Preserve auto-assigned port on updates unless the cluster changed.
+		if existing.PortAutoAssigned {
+			pm.PortAutoAssigned = true
+			if !info.clusterChanged {
+				pm.ListenPort = existing.ListenPort
+			} else {
+				pm.ListenPort = 0
+			}
+		}
+
+		if pm.ListenPort == 0 {
+			port, txErr := m.assignPort(ctx, transaction, pm.ProxyCluster)
+			if txErr != nil {
+				return txErr
+			}
+			pm.ListenPort = port
+			pm.PortAutoAssigned = true
+		}
+
 		endpointsChanged := existing.Protocol != pm.Protocol ||
 			existing.ListenPort != pm.ListenPort ||
 			existing.TargetID != pm.TargetID ||
 			existing.TargetType != pm.TargetType ||
 			existing.TargetPort != pm.TargetPort
 		if endpointsChanged || info.clusterChanged {
-			if txErr := m.checkClusterCapabilities(ctx, pm); txErr != nil {
-				return txErr
-			}
 			if txErr := m.checkPortConflict(ctx, transaction, pm); txErr != nil {
 				return txErr
 			}
@@ -374,23 +403,50 @@ func (m *managerImpl) checkPortConflict(ctx context.Context, transaction store.S
 	return nil
 }
 
-func (m *managerImpl) checkClusterCapabilities(ctx context.Context, pm *portmapping.PortMapping) error {
+// applyAutoAssignIfNeeded forces auto-assignment when the cluster does not support dedicated ports,
+// regardless of what the user specified.
+func (m *managerImpl) applyAutoAssignIfNeeded(ctx context.Context, pm *portmapping.PortMapping) {
 	if m.proxyGRPCServer == nil {
-		return nil
+		return
 	}
 
 	for _, cluster := range m.proxyGRPCServer.GetAvailableClusters() {
 		if cluster.Address == pm.ProxyCluster {
 			if !cluster.SupportsCustomPorts {
-				return status.Errorf(status.PreconditionFailed,
-					"cluster %s does not support custom ports for TCP/UDP port mappings",
-					pm.ProxyCluster)
+				pm.ListenPort = 0
+				pm.PortAutoAssigned = true
 			}
-			return nil
+			return
 		}
 	}
 
-	// Cluster not connected — allow, deferred rejection at proxy.
-	log.WithContext(ctx).Debugf("cluster %s not connected, allowing port mapping creation", pm.ProxyCluster)
-	return nil
+	log.WithContext(ctx).Debugf("cluster %s not connected, skipping auto-assign check", pm.ProxyCluster)
+}
+
+// assignPort picks a random available port on the cluster within the auto-assign range.
+func (m *managerImpl) assignPort(ctx context.Context, tx store.Store, cluster string) (uint16, error) {
+	pms, err := tx.GetPortMappingsByCluster(ctx, store.LockingStrengthUpdate, cluster)
+	if err != nil {
+		return 0, fmt.Errorf("query cluster ports: %w", err)
+	}
+
+	occupied := make(map[uint16]struct{}, len(pms))
+	for _, pm := range pms {
+		occupied[pm.ListenPort] = struct{}{}
+	}
+
+	for range 100 {
+		port := uint16(autoAssignPortMin + rand.IntN(autoAssignPortMax-autoAssignPortMin+1))
+		if _, taken := occupied[port]; !taken {
+			return port, nil
+		}
+	}
+
+	for port := uint16(autoAssignPortMin); port <= autoAssignPortMax; port++ {
+		if _, taken := occupied[port]; !taken {
+			return port, nil
+		}
+	}
+
+	return 0, status.Errorf(status.PreconditionFailed, "no available ports on cluster %s", cluster)
 }

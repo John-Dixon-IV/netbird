@@ -3172,7 +3172,11 @@ components:
           type: integer
           minimum: 1
           maximum: 65535
-          description: Public listen port
+          description: Public listen port (auto-assigned when port_auto_assigned is true)
+        port_auto_assigned:
+          type: boolean
+          description: Whether the listen port was auto-assigned by management
+          readOnly: true
         target_id:
           type: string
           description: ID of the target peer or resource
@@ -3232,9 +3236,9 @@ components:
           enum: [ tcp, udp ]
         listen_port:
           type: integer
-          minimum: 1
+          minimum: 0
           maximum: 65535
-          description: Public listen port
+          description: Public listen port. Omit or set to 0 for auto-assignment.
         target_id:
           type: string
           description: ID of the target peer or resource
@@ -3262,7 +3266,6 @@ components:
       required:
         - name
         - protocol
-        - listen_port
         - target_id
         - target_type
         - target_port

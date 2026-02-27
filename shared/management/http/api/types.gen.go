@@ -2339,7 +2339,7 @@ type PortMapping struct {
 	// Id Port mapping identifier
 	Id string `json:"id"`
 
-	// ListenPort Public listen port
+	// ListenPort Public listen port (auto-assigned when port_auto_assigned is true)
 	ListenPort int `json:"listen_port"`
 	Meta       struct {
 		CreatedAt time.Time             `json:"created_at"`
@@ -2348,6 +2348,9 @@ type PortMapping struct {
 
 	// Name Human-readable name
 	Name string `json:"name"`
+
+	// PortAutoAssigned Whether the listen port was auto-assigned by management
+	PortAutoAssigned *bool `json:"port_auto_assigned,omitempty"`
 
 	// Protocol Transport protocol
 	Protocol PortMappingProtocol `json:"protocol"`
@@ -2382,8 +2385,8 @@ type PortMappingRequest struct {
 	// Enabled Whether this port mapping is active
 	Enabled bool `json:"enabled"`
 
-	// ListenPort Public listen port
-	ListenPort int `json:"listen_port"`
+	// ListenPort Public listen port. Omit or set to 0 for auto-assignment.
+	ListenPort *int `json:"listen_port,omitempty"`
 
 	// Name Human-readable name
 	Name string `json:"name"`
@@ -2391,7 +2394,7 @@ type PortMappingRequest struct {
 	// Protocol Transport protocol
 	Protocol PortMappingRequestProtocol `json:"protocol"`
 
-	// ProxyCluster Optional proxy cluster override
+	// ProxyCluster Proxy cluster address (required)
 	ProxyCluster *string `json:"proxy_cluster,omitempty"`
 
 	// ProxyProtocol Send PROXY Protocol v2 header (TCP only)

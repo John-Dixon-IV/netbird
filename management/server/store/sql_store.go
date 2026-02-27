@@ -5119,6 +5119,21 @@ func (s *SqlStore) GetPortMappingsByClusterAndPort(ctx context.Context, lockStre
 	return pms, nil
 }
 
+// GetPortMappingsByCluster returns all port mappings for the given proxy cluster.
+func (s *SqlStore) GetPortMappingsByCluster(ctx context.Context, lockStrength LockingStrength, proxyCluster string) ([]*portmapping.PortMapping, error) {
+	tx := s.db.WithContext(ctx)
+	if lockStrength != LockingStrengthNone {
+		tx = tx.Clauses(clause.Locking{Strength: string(lockStrength)})
+	}
+
+	var pms []*portmapping.PortMapping
+	result := tx.Where("proxy_cluster = ?", proxyCluster).Find(&pms)
+	if result.Error != nil {
+		return nil, status.Errorf(status.Internal, "query port mappings by cluster")
+	}
+	return pms, nil
+}
+
 func (s *SqlStore) GetCustomDomain(ctx context.Context, accountID string, domainID string) (*domain.Domain, error) {
 	tx := s.db
 

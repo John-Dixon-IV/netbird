@@ -394,7 +394,7 @@ func TestGetAvailableClusters_ReportsCapabilities(t *testing.T) {
 	assert.False(t, clusterMap["cluster-c.example.com"].SupportsCustomPorts, "cluster C has legacy proxy with nil capabilities")
 }
 
-func TestSendPortMappingUpdateToCluster_OnlyCustomPortProxies(t *testing.T) {
+func TestSendPortMappingUpdateToCluster_AllProxiesReceive(t *testing.T) {
 	tokenStore := NewOneTimeTokenStore(time.Hour)
 	defer tokenStore.Close()
 
@@ -423,8 +423,12 @@ func TestSendPortMappingUpdateToCluster_OnlyCustomPortProxies(t *testing.T) {
 	assert.NotNil(t, pmCustom, "proxy with custom ports should receive port mapping")
 	assert.NotEmpty(t, pmCustom.AuthToken, "create should include auth token")
 
-	assert.True(t, drainEmpty(chLegacy), "proxy without custom ports should NOT receive port mapping")
-	assert.True(t, drainEmpty(chNil), "proxy with nil capabilities should NOT receive port mapping")
+	pmLegacy := drainPortMapping(chLegacy)
+	assert.NotNil(t, pmLegacy, "proxy without custom ports should receive port mapping (auto-assigned)")
+	assert.NotEmpty(t, pmLegacy.AuthToken, "create should include auth token")
+
+	pmNil := drainPortMapping(chNil)
+	assert.NotNil(t, pmNil, "proxy with nil capabilities should receive port mapping")
 }
 
 func TestSendPortMappingUpdateToCluster_DeleteNoToken(t *testing.T) {
@@ -525,7 +529,7 @@ func TestServiceModifyNotifications(t *testing.T) {
 
 	newServer := func() (*ProxyServiceServer, map[string]chan *proto.GetMappingUpdateResponse) {
 		s := &ProxyServiceServer{
-			tokenStore:  tokenStore,
+			tokenStore: tokenStore,
 		}
 		chs := map[string]chan *proto.GetMappingUpdateResponse{
 			"cluster-a": registerFakeProxyWithCaps(s, "proxy-a", "cluster-a", &proto.ProxyCapabilities{SupportsCustomPorts: true}),
@@ -675,7 +679,7 @@ func TestServiceModifyNotifications(t *testing.T) {
 
 	t.Run("TLS custom port filtered for legacy proxy", func(t *testing.T) {
 		s := &ProxyServiceServer{
-			tokenStore:  tokenStore,
+			tokenStore: tokenStore,
 		}
 		const cluster = "proxy.example.com"
 		chModern := registerFakeProxyWithCaps(s, "modern", cluster, &proto.ProxyCapabilities{SupportsCustomPorts: true})
@@ -694,7 +698,7 @@ func TestServiceModifyNotifications(t *testing.T) {
 
 	t.Run("TLS on default port NOT filtered for legacy proxy", func(t *testing.T) {
 		s := &ProxyServiceServer{
-			tokenStore:  tokenStore,
+			tokenStore: tokenStore,
 		}
 		const cluster = "proxy.example.com"
 		chLegacy := registerFakeProxyWithCaps(s, "legacy", cluster, &proto.ProxyCapabilities{SupportsCustomPorts: false})
@@ -754,7 +758,7 @@ func TestPortMappingModifyNotifications(t *testing.T) {
 
 	newServer := func() (*ProxyServiceServer, map[string]chan *proto.GetMappingUpdateResponse) {
 		s := &ProxyServiceServer{
-			tokenStore:  tokenStore,
+			tokenStore: tokenStore,
 		}
 		chs := map[string]chan *proto.GetMappingUpdateResponse{
 			"cluster-a": registerFakeProxyWithCaps(s, "proxy-a", "cluster-a", &proto.ProxyCapabilities{SupportsCustomPorts: true}),

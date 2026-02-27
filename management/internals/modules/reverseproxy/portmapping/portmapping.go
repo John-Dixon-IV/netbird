@@ -37,22 +37,23 @@ type PortMappingMeta struct {
 	Status    Status
 }
 
-// PortMapping represents a standalone L4 TCP or UDP port forward: cluster:port:protocol → target_address.
+// PortMapping represents a standalone L4 TCP or UDP port forward: cluster:port:protocol -> target_address.
 type PortMapping struct {
-	ID              string `gorm:"primaryKey"`
-	AccountID       string `gorm:"index"`
-	Name            string
-	ProxyCluster    string `gorm:"index"`
-	Protocol        Protocol
-	ListenPort      uint16
-	TargetID        string                  `gorm:"index"`
-	TargetType      reverseproxy.TargetType `gorm:"index"`
-	TargetPort      uint16
-	TargetHost      netip.Addr `gorm:"serializer:json"`
-	ResolvedAddress string     `gorm:"-"`
-	ProxyProtocol   bool
-	Enabled         bool
-	Meta            PortMappingMeta `gorm:"embedded;embeddedPrefix:meta_"`
+	ID               string `gorm:"primaryKey"`
+	AccountID        string `gorm:"index"`
+	Name             string
+	ProxyCluster     string `gorm:"index"`
+	Protocol         Protocol
+	ListenPort       uint16
+	PortAutoAssigned bool
+	TargetID         string                  `gorm:"index"`
+	TargetType       reverseproxy.TargetType `gorm:"index"`
+	TargetPort       uint16
+	TargetHost       netip.Addr `gorm:"serializer:json"`
+	ResolvedAddress  string     `gorm:"-"`
+	ProxyProtocol    bool
+	Enabled          bool
+	Meta             PortMappingMeta `gorm:"embedded;embeddedPrefix:meta_"`
 }
 
 // InitNewRecord generates a new unique ID and resets metadata for a newly created PortMapping.
@@ -77,9 +78,7 @@ func (pm *PortMapping) Validate() error {
 		return errors.New("protocol must be tcp or udp")
 	}
 
-	if pm.ListenPort == 0 {
-		return errors.New("listen_port must be between 1 and 65535")
-	}
+	// ListenPort == 0 is allowed and means auto-assign.
 
 	if pm.TargetID == "" {
 		return errors.New("target_id is required")
@@ -109,15 +108,16 @@ func (pm *PortMapping) Validate() error {
 // ToAPIResponse converts to the API response model.
 func (pm *PortMapping) ToAPIResponse() *api.PortMapping {
 	resp := &api.PortMapping{
-		Id:            pm.ID,
-		Name:          pm.Name,
-		Protocol:      api.PortMappingProtocol(pm.Protocol),
-		ListenPort:    int(pm.ListenPort),
-		TargetId:      pm.TargetID,
-		TargetType:    api.PortMappingTargetType(pm.TargetType),
-		TargetPort:    int(pm.TargetPort),
-		ProxyProtocol: &pm.ProxyProtocol,
-		Enabled:       pm.Enabled,
+		Id:               pm.ID,
+		Name:             pm.Name,
+		Protocol:         api.PortMappingProtocol(pm.Protocol),
+		ListenPort:       int(pm.ListenPort),
+		PortAutoAssigned: &pm.PortAutoAssigned,
+		TargetId:         pm.TargetID,
+		TargetType:       api.PortMappingTargetType(pm.TargetType),
+		TargetPort:       int(pm.TargetPort),
+		ProxyProtocol:    &pm.ProxyProtocol,
+		Enabled:          pm.Enabled,
 		Meta: struct {
 			CreatedAt time.Time                 `json:"created_at"`
 			Status    api.PortMappingMetaStatus `json:"status"`
@@ -141,10 +141,12 @@ func (pm *PortMapping) FromAPIRequest(req *api.PortMappingRequest, accountID str
 	pm.AccountID = accountID
 	pm.Name = req.Name
 	pm.Protocol = Protocol(req.Protocol)
-	if req.ListenPort < 0 || req.ListenPort > 65535 {
-		return fmt.Errorf("listen_port %d out of range 0–65535", req.ListenPort)
+	if req.ListenPort != nil {
+		if *req.ListenPort < 0 || *req.ListenPort > 65535 {
+			return fmt.Errorf("listen_port %d out of range 0-65535", *req.ListenPort)
+		}
+		pm.ListenPort = uint16(*req.ListenPort)
 	}
-	pm.ListenPort = uint16(req.ListenPort)
 	pm.TargetID = req.TargetId
 	pm.TargetType = reverseproxy.TargetType(req.TargetType)
 	if req.TargetPort < 0 || req.TargetPort > 65535 {
@@ -192,20 +194,21 @@ func (pm *PortMapping) ToProto(opType proto.ProxyMappingUpdateType, authToken st
 // Copy returns a deep copy of the PortMapping.
 func (pm *PortMapping) Copy() *PortMapping {
 	return &PortMapping{
-		ID:              pm.ID,
-		AccountID:       pm.AccountID,
-		Name:            pm.Name,
-		ProxyCluster:    pm.ProxyCluster,
-		Protocol:        pm.Protocol,
-		ListenPort:      pm.ListenPort,
-		TargetID:        pm.TargetID,
-		TargetType:      pm.TargetType,
-		TargetPort:      pm.TargetPort,
-		TargetHost:      pm.TargetHost,
-		ResolvedAddress: pm.ResolvedAddress,
-		ProxyProtocol:   pm.ProxyProtocol,
-		Enabled:         pm.Enabled,
-		Meta:            pm.Meta,
+		ID:               pm.ID,
+		AccountID:        pm.AccountID,
+		Name:             pm.Name,
+		ProxyCluster:     pm.ProxyCluster,
+		Protocol:         pm.Protocol,
+		ListenPort:       pm.ListenPort,
+		PortAutoAssigned: pm.PortAutoAssigned,
+		TargetID:         pm.TargetID,
+		TargetType:       pm.TargetType,
+		TargetPort:       pm.TargetPort,
+		TargetHost:       pm.TargetHost,
+		ResolvedAddress:  pm.ResolvedAddress,
+		ProxyProtocol:    pm.ProxyProtocol,
+		Enabled:          pm.Enabled,
+		Meta:             pm.Meta,
 	}
 }
 

@@ -44,9 +44,9 @@ import (
 	"github.com/netbirdio/netbird/proxy/internal/health"
 	"github.com/netbirdio/netbird/proxy/internal/k8s"
 	"github.com/netbirdio/netbird/proxy/internal/metrics"
+	"github.com/netbirdio/netbird/proxy/internal/netutil"
 	"github.com/netbirdio/netbird/proxy/internal/proxy"
 	"github.com/netbirdio/netbird/proxy/internal/roundtrip"
-	"github.com/netbirdio/netbird/proxy/internal/netutil"
 	nbtcp "github.com/netbirdio/netbird/proxy/internal/tcp"
 	"github.com/netbirdio/netbird/proxy/internal/types"
 	udprelay "github.com/netbirdio/netbird/proxy/internal/udp"
@@ -651,9 +651,6 @@ func (s *Server) routerForPort(ctx context.Context, port uint16) (*nbtcp.Router,
 	if port == 0 || port == s.mainPort {
 		return s.mainRouter, nil
 	}
-	if !s.SupportsCustomPorts {
-		return nil, fmt.Errorf("custom port %d not supported", port)
-	}
 	return s.getOrCreatePortRouter(ctx, port)
 }
 
@@ -1001,10 +998,6 @@ func (s *Server) setupPortMappingRelays(ctx context.Context, pm *proto.PortMappi
 		return fmt.Errorf("empty target address for port mapping %s", pmID)
 	}
 
-	if !s.SupportsCustomPorts {
-		return fmt.Errorf("custom ports not supported on this proxy")
-	}
-
 	if s.WireguardPort != 0 && int(port) == s.WireguardPort {
 		return fmt.Errorf("port %d conflicts with WireGuard port", port)
 	}
@@ -1097,9 +1090,6 @@ func (s *Server) setupMappingRoutes(ctx context.Context, mapping *proto.ProxyMap
 		tlsPort, err := netutil.ValidatePort(tls.ListenPort)
 		if err != nil {
 			return fmt.Errorf("TLS endpoint for service %s: %w", svcID, err)
-		}
-		if tlsPort != s.mainPort && !s.SupportsCustomPorts {
-			return fmt.Errorf("custom port %d not supported on this proxy", tlsPort)
 		}
 		{
 			router, err := s.routerForPort(ctx, tlsPort)
